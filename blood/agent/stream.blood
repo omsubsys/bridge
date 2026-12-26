@@ -77,9 +77,9 @@ priv fn Stream.perform(mut s: Stream, command: transport.Command) -> bool needs 
     match command {
         .Nothing => ()
         .Release => return true
-        .Resize { width, height } => s.hyprland.resize_window(s.address, width, height)?
+        .Resize { width, height } => s.resize(width, height)?
         .Inject(event) => if s.allow_input {
-            try { s.input.apply(s.hyprland, mut s.wayland, event)? } catch {
+            try { s.input.apply(mut s.hyprland, mut s.wayland, event)? } catch {
                 sys.Failed { reason } => {
                     s.abandon_input()
                     fail sys.Failed { reason: reason.clone() }
@@ -88,6 +88,18 @@ priv fn Stream.perform(mut s: Stream, command: transport.Command) -> bool needs 
         }
     }
     false
+}
+
+/// Ask Hyprland for a window whose frames are `width` by `height`.
+priv fn Stream.resize(mut s: Stream, width: u32, height: u32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let percent: u64 = if s.hyprland.window(s.window)? is .Some(client) {
+        s.hyprland.scale_percent(client)
+    } else {
+        100
+    }
+    let target_width = (width.to_u64() * 100 + percent / 2) / percent
+    let target_height = (height.to_u64() * 100 + percent / 2) / percent
+    s.hyprland.resize_window(s.address, target_width, target_height)?
 }
 
 /// Apply up to 32 consumer packets. Returns whether input must be released and
@@ -354,6 +366,9 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, gene
     }
     defer {
         s.events.close()
+        if s.allow_input {
+            s.wayland.settle()
+        }
         s.wayland.close()
     }
     let watcher = std.sys.Signals.open(watched_signals()) catch {

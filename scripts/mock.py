@@ -7,6 +7,7 @@ agent sends, including passed file descriptors.
 import array
 import json
 import os
+import re
 import queue
 import select
 import shutil
@@ -284,6 +285,8 @@ class Hyprland:
         self.active = None
         self.log = []  # every request, in order
         self.dispatch_reply = "ok"
+        self.lua = False  # answer `dispatch` as Hyprland 0.55 and later do
+        self.scale = 1.0
         self.replies = {}  # request -> raw reply
         self._lock = threading.Lock()
         self._listeners = []
@@ -340,11 +343,17 @@ class Hyprland:
                 return self.replies[request]
             if request == "j/clients":
                 return json.dumps(self.clients, ensure_ascii=False).encode()
+            if request == "j/monitors":
+                return json.dumps([{"id": 0, "scale": self.scale}]).encode()
             if request == "j/activewindow":
                 return json.dumps({"address": self.active} if self.active else {}).encode()
             if not request.startswith("dispatch "):
                 return f"unknown request: {request}\n".encode()
             command = request[len("dispatch ") :]
+            if self.lua:
+                if not command.startswith("hl."):
+                    return b'error: [string "return hl.dispatch(...)"]:1: \')\' expected\n'
+                command = from_lua(command)
             if self.dispatch_reply == "ok":
                 if command.startswith("focuswindow address:"):
                     self.active = command.split(":", 1)[1]
@@ -354,10 +363,23 @@ class Hyprland:
             return (self.dispatch_reply + "\n").encode()
 
 
+def from_lua(command):
+    """The plain form of a Lua dispatcher, or the command itself if unknown."""
+    for pattern_, plain in (
+        (r"hl\.dsp\.focus\(\{window = 'address:(\w+)'\}\)", r"focuswindow address:\1"),
+        (r"hl\.dsp\.cursor\.move\(\{x = (-?\d+), y = (-?\d+)\}\)", r"movecursor \1 \2"),
+        (r"hl\.dsp\.window\.resize\(\{x = (\d+), y = (\d+), relative = false, window = 'address:(\w+)'\}\)",
+         r"resizewindowpixel exact \1 \2,address:\3"),
+    ):
+        if match := re.fullmatch(pattern_, command):
+            return match.expand(plain)
+    return command
+
+
 def client(**changes):
     value = {
         "address": ADDRESS, "mapped": True, "hidden": False, "at": [100, 200], "size": [96, 64],
-        "title": "Fixture Window", "class": "fixture",
+        "title": "Fixture Window", "class": "fixture", "monitor": 0,
     }
     value.update(changes)
     return value

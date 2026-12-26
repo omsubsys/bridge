@@ -16,6 +16,8 @@ pub struct Client {
     pub width: i64
     pub height: i64
     pub title: str
+    /// The monitor's id, or -1 when the list does not say.
+    pub monitor: i64
 }
 
 priv fn hex_value(text: str) -> Option<u64> {
@@ -117,7 +119,7 @@ priv fn pair(v: std.json.Value) -> (i64, i64) fails { sys.Failed } {
 
 priv fn client(v: std.json.Value) -> Client fails { sys.Failed } {
     let .Object { keys, values } = v else { fail malformed_list() }
-    let c = Client { address: "", mapped: false, hidden: false, x: 0, y: 0, width: 0, height: 0, title: "" }
+    let c = Client { address: "", mapped: false, hidden: false, x: 0, y: 0, width: 0, height: 0, title: "", monitor: -1 }
     // Each known field may appear once; other fields are ignored.
     let seen: u32 = 0
     for i in 0..keys.len() {
@@ -128,6 +130,7 @@ priv fn client(v: std.json.Value) -> Client fails { sys.Failed } {
             "at" => 8
             "size" => 16
             "title" => 32
+            "monitor" => 64
             _ => 0
         }
         if bit == 0 { continue }
@@ -147,8 +150,10 @@ priv fn client(v: std.json.Value) -> Client fails { sys.Failed } {
             let (width, height) = pair(values[i])?
             c.width = width
             c.height = height
-        } else {
+        } else if bit == 32 {
             c.title = text_value(values[i])?
+        } else {
+            c.monitor = integer(values[i])?
         }
     }
     if (seen & 1) == 0 { fail malformed_list() }
@@ -185,6 +190,8 @@ pub fn parse_active(response: [u8]) -> Option<u64> fails { sys.Failed } {
 pub struct Hyprland {
     priv socket: str
     priv event_socket: str
+    /// Set once Hyprland answers a dispatch as its Lua parser does.
+    priv lua: bool
 }
 
 pub fn Hyprland.new(instance: str, runtime_dir: str) -> Hyprland fails { sys.Failed } {
@@ -195,7 +202,7 @@ pub fn Hyprland.new(instance: str, runtime_dir: str) -> Hyprland fails { sys.Fai
         fail sys.Failed { reason: "runtime directory must be absolute" }
     }
     let base = std.path.join(std.path.join(runtime_dir, "hypr"), instance)
-    Hyprland { socket: std.path.join(base, ".socket.sock"), event_socket: std.path.join(base, ".socket2.sock") }
+    Hyprland { socket: std.path.join(base, ".socket.sock"), event_socket: std.path.join(base, ".socket2.sock"), lua: false }
 }
 
 priv fn await_ready(fd: i32, events: i16) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
@@ -280,15 +287,24 @@ pub fn Hyprland.active_address(h: Hyprland) -> Option<u64> needs { sys.Shim, std
     parse_active(response.view_of())?
 }
 
-priv fn Hyprland.dispatch(h: Hyprland, argument: str) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
-    let response = h.request("dispatch $argument")?
-    let text = std.text.from_utf8_lossy(response.view_of())
-    let answer = std.text.trim(text)
-    if answer == "ok" { return }
-    if answer.is_empty() {
-        fail sys.Failed { reason: "Hyprland rejected dispatch" }
+/// Run a dispatcher. Hyprland 0.55 and later read `dispatch` as Lua, and older
+/// versions as `name arguments`; the first Lua refusal switches to Lua for good.
+priv fn Hyprland.dispatch(mut h: Hyprland, plain: str, lua: str) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    while true {
+        let command = if h.lua { lua } else { plain }
+        let response = h.request("dispatch $command")?
+        let text = std.text.from_utf8_lossy(response.view_of())
+        let answer = std.text.trim(text)
+        if answer == "ok" { return }
+        if !h.lua && answer.contains("hl.dispatch") {
+            h.lua = true
+            continue
+        }
+        if answer.is_empty() {
+            fail sys.Failed { reason: "Hyprland rejected dispatch" }
+        }
+        fail sys.Failed { reason: "Hyprland dispatch failed: $answer" }
     }
-    fail sys.Failed { reason: "Hyprland dispatch failed: $answer" }
 }
 
 pub fn canonical_address(address: u64) -> str {
@@ -304,18 +320,72 @@ pub fn canonical_address(address: u64) -> str {
     "0x$text"
 }
 
-pub fn Hyprland.focus_window(h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+pub fn Hyprland.focus_window(mut h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     let target = canonical_address(address)
-    h.dispatch("focuswindow address:$target")?
+    h.dispatch("focuswindow address:$target", "hl.dsp.focus({window = 'address:$target'})")?
 }
 
-pub fn Hyprland.move_cursor(h: Hyprland, x: i64, y: i64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
-    h.dispatch("movecursor $x $y")?
+pub fn Hyprland.move_cursor(mut h: Hyprland, x: i64, y: i64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    h.dispatch("movecursor $x $y", "hl.dsp.cursor.move({x = $x, y = $y})")?
 }
 
-pub fn Hyprland.resize_window(h: Hyprland, address: u64, width: u32, height: u32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+/// Resize to a size in logical pixels.
+pub fn Hyprland.resize_window(mut h: Hyprland, address: u64, width: u64, height: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     let target = canonical_address(address)
-    h.dispatch("resizewindowpixel exact $width $height,address:$target")?
+    h.dispatch(
+        "resizewindowpixel exact $width $height,address:$target",
+        "hl.dsp.window.resize({x = $width, y = $height, relative = false, window = 'address:$target'})",
+    )?
+}
+
+/// The scale of the client's monitor in percent. Frames are in physical pixels
+/// and everything Hyprland takes is logical. 100 when it cannot be told.
+pub fn Hyprland.scale_percent(h: Hyprland, c: Client) -> u64 needs { sys.Shim, std.os.Libc, std.sys.Clock } {
+    if c.monitor < 0i64 { return 100 }
+    try {
+        let response = h.request("j/monitors")?
+        parse_scale_percent(response.view_of(), c.monitor)
+    } catch {
+        sys.Failed { .. } => 100
+    }
+}
+
+pub fn parse_scale_percent(response: [u8], monitor: i64) -> u64 {
+    let value = std.json.decode_value_bytes(response, 128) catch {
+        std.json.Bad { .. } => return 100
+    }
+    let .List { items } = value else { return 100 }
+    for i in 0..items.len() {
+        let .Object { keys, values } = items[i] else { continue }
+        let found = false
+        let percent: u64 = 100
+        for k in 0..keys.len() {
+            let .Number { value: number } = values[k] else { continue }
+            if keys[k] == "id" {
+                found = number.text == std.text.show(monitor)
+            } else if keys[k] == "scale" {
+                let scale = std.num.parse_f64(number.text) catch {
+                    std.Malformed { .. } => 1.0
+                }
+                if scale >= 0.25 && scale <= 8.0 {
+                    percent = (scale * 100.0 + 0.5).to_u64()
+                }
+            }
+        }
+        if found { return percent }
+    }
+    100
+}
+
+/// A frame coordinate in the window's logical pixels. Hyprland rounds the scale
+/// it reports to two places, which can put the last column of a frame just
+/// outside the window, so a pixel the frame may really have is clamped.
+pub fn logical(pixel: u32, percent: u64, size: u64) -> u64 {
+    let value = pixel.to_u64() * 100 / percent
+    if value >= size && pixel.to_u64() < size * (2 * percent + 1) / 200 {
+        return size - 1
+    }
+    value
 }
 
 pub enum Event {
@@ -334,7 +404,8 @@ pub fn parse_event(line: str) -> Option<Event> {
             sys.Failed { .. } => .None
         }
     }
-    if kind == "windowtitle" {
+    // Real Hyprland puts the title in `windowtitlev2`; its `windowtitle` has none.
+    if kind == "windowtitle" || kind == "windowtitlev2" {
         let comma = data.find(",") catch {
             std.NotFound { .. } => return .None
         }

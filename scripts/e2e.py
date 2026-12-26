@@ -4,8 +4,8 @@
 Usage: e2e.py AGENT [NAME-SUBSTRING...]
 """
 
-import hashlib
 import os
+import re
 import shutil
 import signal
 import struct
@@ -20,8 +20,8 @@ from mock import *
 # Keysyms.
 A, B, SHIFT, CAPS = 0x61, 0x62, 0xFFE1, 0xFFE5
 LEFT_BUTTON, RIGHT_BUTTON, MIDDLE_BUTTON = 0x110, 0x111, 0x112
-# The key request carries the evdev code plus 8.
-KEY_A, KEY_B, KEY_SHIFT, KEY_CAPS = 38, 56, 50, 66
+SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "blood", "agent")
+KEY_A, KEY_B, KEY_SHIFT, KEY_CAPS = 30, 48, 42, 58  # evdev codes
 USAGE = "usage: wayland-bridge-agent --wayland-display DISPLAY --instance SIGNATURE [--window ID [--allow-input]]"
 TESTS = []
 
@@ -202,7 +202,8 @@ def streams_input_and_lifecycle(fixture):
     stream.expect(FRAME)
     until(lambda: fixture.wayland.keymaps, "keymap")
     keymap = fixture.wayland.keymaps[0]
-    assert keymap.startswith(b"xkb_keymap {") and hashlib.sha256(keymap).hexdigest() == KEYMAP_SHA256
+    # A C string holding xkbcommon's own compilation of the layout.
+    assert keymap == open(os.path.join(SOURCE, "us-pc105.xkb"), "rb").read() + b"\0"
 
     # Hyprland loads it with xkbcommon, so xkbcommon must accept it.
     if xkbcli := shutil.which("xkbcli"):
@@ -284,6 +285,57 @@ def streams_input_and_lifecycle(fixture):
 
 
 @test
+def keycodes_agree_with_the_keymap(fixture):
+    """The agent sends evdev codes; the compositor adds 8 to reach the XKB keycode."""
+    keymap = open(os.path.join(SOURCE, "us-pc105.xkb")).read()
+    data = open(os.path.join(SOURCE, "keymap_data.blood")).read()
+    keysyms, codes = ([int(v) for v in re.search(name + r".*?= \[([\d, ]+)\]", data).group(1).split(",")]
+                      for name in ("KEYSYMS", "CODES"))
+    keycodes = {name: int(code) for name, code in re.findall(r"<(\w+)>\s*= (\d+);", keymap)}
+    first = {keycodes[name]: symbol for name, symbol in
+             re.findall(r"key <(\w+)>\s*\{[^}]*?\[\s*(\w+)", keymap)}
+    names = {"BackSpace": 0xFF08, "Tab": 0xFF09, "Return": 0xFF0D, "Escape": 0xFF1B, "space": 32,
+             "a": 0x61, "1": 0x31, "minus": 0x2D, "Shift_L": 0xFFE1, "Control_L": 0xFFE3}
+    for name, keysym in names.items():
+        code = codes[keysyms.index(keysym)]
+        assert first[code + 8] == name, (name, code, first.get(code + 8))
+    assert all(code + 8 in first for code in codes)
+
+
+@test
+def lua_configured_hyprland_gets_lua_dispatchers(fixture):
+    fixture.hypr.lua = True
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    stream.motion(5, 6)
+    stream.button(1, True)
+    until(lambda: (LEFT_BUTTON, 1) in fixture.wayland.buttons(), "press")
+    stream.resize(120, 80)
+    until(lambda: fixture.hypr.clients[0]["size"] == [120, 80], "resize")
+    # The plain form is tried once; after its refusal only Lua is sent.
+    assert fixture.hypr.dispatches() == [
+        "focuswindow address:0x12345678",
+        "hl.dsp.focus({window = 'address:0x12345678'})",
+        "hl.dsp.cursor.move({x = 105, y = 206})",
+        "hl.dsp.window.resize({x = 120, y = 80, relative = false, window = 'address:0x12345678'})",
+    ]
+
+
+@test
+def scaled_monitor_maps_frame_pixels(fixture):
+    fixture.hypr.scale = 2.0
+    fixture.hypr.clients = [client(size=[48, 32])]
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)  # 96x64: twice the logical size
+    stream.motion(91, 61)
+    stream.button(1, True)
+    until(lambda: (LEFT_BUTTON, 1) in fixture.wayland.buttons(), "press")
+    assert fixture.hypr.dispatches()[-1] == "movecursor 145 230"
+    stream.resize(120, 80)
+    until(lambda: "resizewindowpixel exact 60 40,address:0x12345678" in fixture.hypr.dispatches(), "resize")
+
+
+@test
 def title_events_update_window_metadata(fixture):
     stream = fixture.stream()
     stream.expect(FRAME)
@@ -291,6 +343,10 @@ def title_events_update_window_metadata(fixture):
     fixture.hypr.emit("windowtitle>>12345678,renamed, with a comma")
     wanted = window_payload(96, 64, "renamed, with a comma")
     until(lambda: stream.expect(WINDOW)[3] == wanted, "new title")
+    # What Hyprland itself sends: a bare `windowtitle`, then the title in `v2`.
+    fixture.hypr.emit("windowtitle>>12345678\nwindowtitlev2>>12345678,again, renamed")
+    wanted = window_payload(96, 64, "again, renamed")
+    until(lambda: stream.expect(WINDOW)[3] == wanted, "v2 title")
 
 
 @test
@@ -560,7 +616,6 @@ def hyprland_that_never_answers_times_out(fixture):
     assert 1.8 < time.monotonic() - started < 5
 
 
-KEYMAP_SHA256 = "6744dd7d37f4d9afc46c86403ae5090615895b8d828beda2c88da5e54556b249"
 
 
 def run_one(agent, function):

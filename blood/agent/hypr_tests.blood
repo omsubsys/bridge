@@ -82,3 +82,29 @@ test "instance signatures cannot escape the runtime directory" {
     assert h.socket == "/run/user/1000/hypr/sig/.socket.sock"
     assert h.event_socket == "/run/user/1000/hypr/sig/.socket2.sock"
 }
+
+test "title events come from either form" {
+    if parse_event("windowtitlev2>>55aabbcc,hello, world") is .Some(.Title { address, title }) {
+        assert address == 0x55aabbcc && title == "hello, world"
+    } else {
+        assert false
+    }
+}
+
+test "monitor scale is read for the client's monitor" {
+    let reply = std.bytes.of_str(r#"[{"id":0,"scale":1.00},{"id":1,"scale":1.33}]"#)
+    assert parse_scale_percent(reply.view_of(), 1) == 133
+    assert parse_scale_percent(reply.view_of(), 0) == 100
+    assert parse_scale_percent(reply.view_of(), 7) == 100
+    assert parse_scale_percent(std.bytes.of_str("unknown request").view_of(), 0) == 100
+}
+
+test "frame pixels map into logical pixels" {
+    assert logical(95, 100, 96) == 95
+    assert logical(96, 100, 96) == 96
+    assert logical(191, 200, 96) == 95
+    assert logical(192, 200, 96) == 96
+    // 758 logical pixels at 4/3 are 1011 wide, and 133 percent is a little low.
+    assert logical(1010, 133, 758) == 757
+    assert logical(1200, 133, 758) == 902
+}

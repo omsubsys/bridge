@@ -5,6 +5,7 @@ namespace wayland
 
 const DISPLAY: u32 = 1
 const SERVER_IDS: u32 = 0xff000000
+const SETTLE_NS: u64 = 500000000
 
 const FREE: u8 = 0
 const CORE: u8 = 1
@@ -417,7 +418,9 @@ pub fn Session.connect(mut s: Session, path: str, allow_input: bool) needs { sys
 }
 
 priv fn Session.send_keymap(mut s: Session) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+    // Compositors read the keymap as a C string, so send its terminator.
     let text = keymap.xkb()
+    text.push("\0")
     let memory = sys.Shim.wb_shm(text.len())
     if memory < 0 {
         fail sys.os_error(0 - memory)
@@ -429,6 +432,27 @@ priv fn Session.send_keymap(mut s: Session) needs { sys.Shim, std.os.Libc } fail
     }
     // Format 1 is XKB text.
     s.request_with_fd(s.keyboard, 0, [1, text.len().to_u32()], memory)?
+}
+
+/// Wait until the compositor has handled what was sent. Closing the socket
+/// with requests still unread would discard them, a held key's release included.
+pub fn Session.settle(mut s: Session) needs { sys.Shim, std.os.Libc, std.sys.Clock } {
+    if s.fd < 0 { return }
+    let _ = try s.await_sync()
+}
+
+priv fn Session.await_sync(mut s: Session) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let callback = s.allocate(CALLBACK)
+    s.synced = false
+    s.request_u32s(DISPLAY, 0, [callback])
+    s.flush()?
+    let scratch = std.bytes.Bytes.zeroed(65536)
+    let deadline = std.sys.Clock.now() + SETTLE_NS
+    while !s.synced && std.sys.Clock.now() < deadline {
+        if sys.poll([s.fd], [sys.POLLIN], 5)? != 0 {
+            s.pump(mut scratch)?
+        }
+    }
 }
 
 pub fn Session.capturing(s: Session) -> bool {
