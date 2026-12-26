@@ -1,0 +1,84 @@
+namespace hypr
+
+priv fn bad_address(text: str) -> bool {
+    try { let _ = parse_address(text)? } catch {
+        sys.Failed { .. } => return true
+    }
+    false
+}
+
+test "addresses give 64-bit values and 32-bit identities" {
+    assert parse_address("0x1234abcd")? == 0x1234abcd
+    assert parse_address("1234abcd")? == 0x1234abcd
+    assert parse_address(" 0X1234ABCD ")? == 0x1234abcd
+    assert bad_address("0x0")
+    assert bad_address("nope")
+    assert bad_address("")
+    assert bad_address("0x")
+    assert bad_address("+1")
+    assert bad_address("0x10000000000000000")
+    let reply = r#"[{"address":"0x123456789abcdef0","mapped":true,"hidden":false,"at":[1,2],"size":[96,64],"title":"test","class":"kitty"}]"#
+    let clients = parse_clients(std.bytes.of_str(reply).view_of())?
+    assert clients.len() == 1
+    assert clients[0].number() == .Some(0x123456789abcdef0)
+    assert clients[0].id()? == 0x9abcdef0
+    assert clients[0].is_listed()
+}
+
+test "client lists default missing fields and reject wrong types" {
+    let clients = parse_clients(std.bytes.of_str(r#"[{"address":"1"}]"#).view_of())?
+    assert !clients[0].mapped && !clients[0].hidden && clients[0].title == ""
+    assert !clients[0].is_listed()
+    for reply in ["{}", "[1]", r#"[{}]"#, r#"[{"address":"1","size":[1,2,3]}]"#, r#"[{"address":"1","title":3}]"#] {
+        let refused = try {
+            let _ = parse_clients(std.bytes.of_str(reply).view_of())?
+            false
+        } catch {
+            sys.Failed { .. } => true
+        }
+        assert refused
+    }
+}
+
+priv fn active(text: str) -> Option<u64> fails { sys.Failed } {
+    parse_active(std.bytes.of_str(text).view_of())?
+}
+
+test "the active window may be absent" {
+    assert active("{}")?.is_none()
+    assert active(r#"{"address":""}"#)?.is_none()
+    assert active(r#"{"address":5}"#)?.is_none()
+    assert active(r#"{"address":"0x2a","title":"x"}"#)? == .Some(42)
+}
+
+test "events name the window that closed or changed its title" {
+    assert parse_event("closewindow>>55aabbcc") is .Some(.Closed(0x55aabbcc))
+    assert parse_event("windowtitle>>55aabbcc,hello, world") is .Some(.Title { .. })
+    if parse_event("windowtitle>>55aabbcc,hello, world") is .Some(.Title { address, title }) {
+        assert address == 0x55aabbcc
+        assert title == "hello, world"
+    }
+    assert parse_event("workspace>>1") is .None
+    assert parse_event("windowtitle>>55aabbcc") is .None
+    assert parse_event("closewindow") is .None
+}
+
+test "addresses are sent back in lower-case hex" {
+    assert canonical_address(0x1) == "0x1"
+    assert canonical_address(0x55d0aa2b1c0f) == "0x55d0aa2b1c0f"
+}
+
+test "instance signatures cannot escape the runtime directory" {
+    for instance in ["", ".", "..", "a/b"] {
+        let refused = try {
+            let _ = Hyprland.new(instance, "/run/user/1000")?
+            false
+        } catch {
+            sys.Failed { .. } => true
+        }
+        assert refused
+    }
+    let h = Hyprland.new("sig", "/run/user/1000")?
+    assert h.socket == "/run/user/1000/hypr/sig/.socket.sock"
+    assert h.event_socket == "/run/user/1000/hypr/sig/.socket2.sock"
+}

@@ -1,0 +1,36 @@
+namespace keymap
+
+test "level-zero keysyms map to evdev codes" {
+    assert keycode(0x61) == .Some(30)
+    assert keycode(0x31) == .Some(2)
+    assert keycode(0x20) == .Some(57)
+    assert keycode(0xff0d) == .Some(28)
+    assert keycode(0xffe1) == .Some(42)
+    assert keycode(0xffe3) == .Some(29)
+    assert keycode(0xff1b) == .Some(1)
+    assert keycode(0xff51) == .Some(105)
+    // Shifted symbols and unknown keysyms are not level zero.
+    assert keycode(0x41).is_none()
+    assert keycode(0x21).is_none()
+    assert keycode(0).is_none()
+}
+
+test "the keysym table is sorted for searching" {
+    assert KEYSYMS.len() == CODES.len()
+    for i in 1..KEYSYMS.len() {
+        assert KEYSYMS[i - 1] < KEYSYMS[i]
+    }
+    for i in 0..KEYSYMS.len() {
+        assert keycode(KEYSYMS[i]) == .Some(CODES[i])
+    }
+}
+
+test "modifier keys hold or lock their mask" {
+    assert depressed_mask(0xffe2) == SHIFT_MASK
+    assert depressed_mask(0xffe4) == CONTROL_MASK
+    assert depressed_mask(0xffea) == ALT_MASK
+    assert depressed_mask(0xffeb) == SUPER_MASK
+    assert depressed_mask(0x61) == 0 && locked_mask(0x61) == 0
+    assert locked_mask(0xffe5) == LOCK_MASK && depressed_mask(0xffe5) == 0
+    assert locked_mask(0xff7f) == 16
+}

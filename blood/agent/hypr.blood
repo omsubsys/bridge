@@ -1,0 +1,419 @@
+namespace hypr
+
+/// Hyprland must answer each read and write of a request within this long.
+const TIMEOUT_MS: i32 = 2000
+const MAX_RESPONSE: u64 = 4194304
+/// Longer event lines are dropped.
+const MAX_EVENT: u64 = 1048576
+
+@derive(std.Default)
+pub struct Client {
+    pub address: str
+    pub mapped: bool
+    pub hidden: bool
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+    pub title: str
+}
+
+priv fn hex_value(text: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    let value = std.bytes.parse_u64(bytes.view_of(), 16, mut at) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if at != bytes.len() { return .None }
+    .Some(value)
+}
+
+pub fn parse_address(text: str) -> u64 fails { sys.Failed } {
+    let trimmed = std.text.trim(text)
+    let start: u64 = if trimmed.starts_with("0x") || trimmed.starts_with("0X") { 2 } else { 0 }
+    let bytes = std.bytes.of_str(trimmed)
+    let digits = bytes.view_of()[start..]
+    let hex = digits.len() > 0
+    for b in digits {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+            hex = false
+        }
+    }
+    if !hex {
+        fail sys.Failed { reason: "invalid Hyprland window address" }
+    }
+    let rest = std.text.from_utf8_lossy(digits)
+    let .Some(address) = hex_value(rest) else {
+        fail sys.Failed { reason: "invalid Hyprland address" }
+    }
+    if address == 0 {
+        fail sys.Failed { reason: "zero Hyprland window address" }
+    }
+    address
+}
+
+/// The address as an integer, if it is a valid one.
+pub fn Client.number(c: Client) -> Option<u64> {
+    try { .Some(parse_address(c.address)?) } catch {
+        sys.Failed { .. } => .None
+    }
+}
+
+/// Protocol catalogue and `--window` identities are the low 32 bits of the
+/// address, the handle `capture_toplevel` takes.
+pub fn Client.id(c: Client) -> u32 fails { sys.Failed } {
+    let id = (parse_address(c.address)? & 0xffffffff).to_u32()
+    if id == 0 {
+        fail sys.Failed { reason: "zero window id" }
+    }
+    id
+}
+
+pub fn Client.pixel_width(c: Client) -> u32 fails { sys.Failed } {
+    if c.width <= 0i64 || c.width > 16384i64 {
+        fail sys.Failed { reason: "window width" }
+    }
+    c.width.to_u32()
+}
+
+pub fn Client.pixel_height(c: Client) -> u32 fails { sys.Failed } {
+    if c.height <= 0i64 || c.height > 16384i64 {
+        fail sys.Failed { reason: "window height" }
+    }
+    c.height.to_u32()
+}
+
+/// Mapped, visible and of a usable size.
+pub fn Client.is_listed(c: Client) -> bool {
+    c.mapped && !c.hidden && c.width > 0i64 && c.width <= 16384i64 && c.height > 0i64 && c.height <= 16384i64
+}
+
+priv fn malformed_list() -> sys.Failed {
+    sys.Failed { reason: "malformed Hyprland client list" }
+}
+
+priv fn flag(v: std.json.Value) -> bool fails { sys.Failed } {
+    let .Bool { value } = v else { fail malformed_list() }
+    value
+}
+
+priv fn text_value(v: std.json.Value) -> str fails { sys.Failed } {
+    let .Str { value } = v else { fail malformed_list() }
+    value.clone()
+}
+
+priv fn integer(v: std.json.Value) -> i64 fails { sys.Failed } {
+    let .Number { value } = v else { fail malformed_list() }
+    std.num.parse_i64(value.text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail malformed_list()
+    }
+}
+
+priv fn pair(v: std.json.Value) -> (i64, i64) fails { sys.Failed } {
+    let .List { items } = v else { fail malformed_list() }
+    if items.len() != 2 { fail malformed_list() }
+    (integer(items[0])?, integer(items[1])?)
+}
+
+priv fn client(v: std.json.Value) -> Client fails { sys.Failed } {
+    let .Object { keys, values } = v else { fail malformed_list() }
+    let c = Client { address: "", mapped: false, hidden: false, x: 0, y: 0, width: 0, height: 0, title: "" }
+    // Each known field may appear once; other fields are ignored.
+    let seen: u32 = 0
+    for i in 0..keys.len() {
+        let bit: u32 = match keys[i] {
+            "address" => 1
+            "mapped" => 2
+            "hidden" => 4
+            "at" => 8
+            "size" => 16
+            "title" => 32
+            _ => 0
+        }
+        if bit == 0 { continue }
+        if (seen & bit) != 0 { fail malformed_list() }
+        seen |= bit
+        if bit == 1 {
+            c.address = text_value(values[i])?
+        } else if bit == 2 {
+            c.mapped = flag(values[i])?
+        } else if bit == 4 {
+            c.hidden = flag(values[i])?
+        } else if bit == 8 {
+            let (x, y) = pair(values[i])?
+            c.x = x
+            c.y = y
+        } else if bit == 16 {
+            let (width, height) = pair(values[i])?
+            c.width = width
+            c.height = height
+        } else {
+            c.title = text_value(values[i])?
+        }
+    }
+    if (seen & 1) == 0 { fail malformed_list() }
+    move c
+}
+
+pub fn parse_clients(response: [u8]) -> Vec<Client> fails { sys.Failed } {
+    let value = std.json.decode_value_bytes(response, 128) catch {
+        std.json.Bad { .. } => fail malformed_list()
+    }
+    let .List { items } = value else { fail malformed_list() }
+    let clients = Vec.new<Client>()
+    for i in 0..items.len() {
+        clients.push(client(items[i])?)
+    }
+    move clients
+}
+
+pub fn parse_active(response: [u8]) -> Option<u64> fails { sys.Failed } {
+    let value = std.json.decode_value_bytes(response, 128) catch {
+        std.json.Bad { .. } => fail sys.Failed { reason: "malformed active window" }
+    }
+    let .Object { keys, values } = value else { return .None }
+    for i in 0..keys.len() {
+        if keys[i] == "address" {
+            let .Str { value: address } = values[i] else { return .None }
+            if std.text.trim(address).is_empty() { return .None }
+            return .Some(parse_address(address)?)
+        }
+    }
+    .None
+}
+
+pub struct Hyprland {
+    priv socket: str
+    priv event_socket: str
+}
+
+pub fn Hyprland.new(instance: str, runtime_dir: str) -> Hyprland fails { sys.Failed } {
+    if instance.is_empty() || instance.contains("/") || instance == "." || instance == ".." || instance.contains("\0") {
+        fail sys.Failed { reason: "invalid Hyprland instance signature" }
+    }
+    if !runtime_dir.starts_with("/") {
+        fail sys.Failed { reason: "runtime directory must be absolute" }
+    }
+    let base = std.path.join(std.path.join(runtime_dir, "hypr"), instance)
+    Hyprland { socket: std.path.join(base, ".socket.sock"), event_socket: std.path.join(base, ".socket2.sock") }
+}
+
+priv fn await_ready(fd: i32, events: i16) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let deadline = std.sys.Clock.now() + TIMEOUT_MS.to_u64() * 1000000
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail sys.Failed { reason: "Hyprland did not answer in time" }
+        }
+        if sys.poll([fd], [events], ((deadline - now) / 1000000 + 1).to_i32())? != 0 {
+            return
+        }
+    }
+}
+
+priv fn exchange(fd: i32, command: str) -> std.bytes.Bytes needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let sent: u64 = 0
+    let bytes = std.bytes.of_str(command)
+    while sent < bytes.len() {
+        await_ready(fd, sys.POLLOUT)?
+        let n = sys.Shim.wb_send(fd, bytes.view_of()[sent..], -1)
+        if n < 0i64 {
+            fail sys.os_error((0i64 - n).to_i32())
+        }
+        sent += n.to_u64()
+    }
+    let _ = std.os.Libc.shutdown(fd, sys.SHUT_WR) catch {
+        std.os.Errno { code } => fail sys.os_error(code)
+    }
+    let response = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.zeroed(65536)
+    while response.len() < MAX_RESPONSE {
+        await_ready(fd, sys.POLLIN)?
+        let room = scratch.slice_mut(0, std.num.min(65536, MAX_RESPONSE - response.len()))
+        let n = std.os.Libc.read(fd, mut room) catch {
+            std.os.Errno { code } => {
+                if code == sys.EINTR || sys.would_block(code) { continue }
+                fail sys.os_error(code)
+            }
+        }
+        if n == 0i64 { break }
+        response.push_bytes(scratch.view_range(0, n.to_u64()))
+    }
+    move response
+}
+
+priv fn Hyprland.request(h: Hyprland, command: str) -> std.bytes.Bytes needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let fd = sys.connect_unix(h.socket)?
+    defer sys.close(fd)
+    let response = exchange(fd, command)?
+    std.bytes.validate_utf8(response.view_of()) catch {
+        std.Malformed { .. } => fail sys.Failed { reason: "stream did not contain valid UTF-8" }
+    }
+    move response
+}
+
+pub fn Hyprland.clients(h: Hyprland) -> Vec<Client> needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let response = h.request("j/clients")?
+    parse_clients(response.view_of())?
+}
+
+/// The client with this window identity. Two clients sharing it is an error.
+pub fn Hyprland.window(h: Hyprland, id: u32) -> Option<Client> needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let clients = h.clients()?
+    let found: Option<u64> = .None
+    for i in 0..clients.len() {
+        if clients[i].number() is .Some(address) && (address & 0xffffffff) == id.to_u64() {
+            if found.is_some() {
+                fail sys.Failed { reason: "ambiguous Hyprland window id" }
+            }
+            found = .Some(i)
+        }
+    }
+    let .Some(index) = found else { return .None }
+    try { Option.Some(std.Vec.take(mut clients, index)?) } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+pub fn Hyprland.active_address(h: Hyprland) -> Option<u64> needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let response = h.request("j/activewindow")?
+    parse_active(response.view_of())?
+}
+
+priv fn Hyprland.dispatch(h: Hyprland, argument: str) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let response = h.request("dispatch $argument")?
+    let text = std.text.from_utf8_lossy(response.view_of())
+    let answer = std.text.trim(text)
+    if answer == "ok" { return }
+    if answer.is_empty() {
+        fail sys.Failed { reason: "Hyprland rejected dispatch" }
+    }
+    fail sys.Failed { reason: "Hyprland dispatch failed: $answer" }
+}
+
+pub fn canonical_address(address: u64) -> str {
+    let digits = Vec.new<u8>()
+    let rest = address
+    while true {
+        digits.push(std.enc.hex_digit_lower(rest & 0xf))
+        rest >>= 4
+        if rest == 0 { break }
+    }
+    digits.reverse()
+    let text = std.text.from_utf8_lossy(digits.view_of())
+    "0x$text"
+}
+
+pub fn Hyprland.focus_window(h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch("focuswindow address:$target")?
+}
+
+pub fn Hyprland.move_cursor(h: Hyprland, x: i64, y: i64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    h.dispatch("movecursor $x $y")?
+}
+
+pub fn Hyprland.resize_window(h: Hyprland, address: u64, width: u32, height: u32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch("resizewindowpixel exact $width $height,address:$target")?
+}
+
+pub enum Event {
+    Closed(u64)
+    Title { address: u64, title: str }
+}
+
+pub fn parse_event(line: str) -> Option<Event> {
+    let split = line.find(">>") catch {
+        std.NotFound { .. } => return .None
+    }
+    let kind = line[0..split]
+    let data = line[split + 2..]
+    if kind == "closewindow" {
+        return try { .Some(.Closed(parse_address(data)?)) } catch {
+            sys.Failed { .. } => .None
+        }
+    }
+    if kind == "windowtitle" {
+        let comma = data.find(",") catch {
+            std.NotFound { .. } => return .None
+        }
+        return try {
+            .Some(.Title { address: parse_address(data[0..comma])?, title: data[comma + 1..].clone() })
+        } catch {
+            sys.Failed { .. } => .None
+        }
+    }
+    .None
+}
+
+/// The event socket, split into lines. Losing it only stops title updates and
+/// prompt close notices.
+pub struct Events {
+    priv fd: i32
+    priv buffer: std.bytes.Bytes
+    priv overlong: bool
+}
+
+pub fn Events.closed() -> Events {
+    Events { fd: -1, buffer: std.bytes.Bytes.new(), overlong: false }
+}
+
+pub fn Hyprland.listen(h: Hyprland) -> Events needs { sys.Shim, std.os.Libc } {
+    let events = Events.closed()
+    try { events.fd = sys.connect_unix(h.event_socket)? } catch {
+        sys.Failed { .. } => return move events
+    }
+    move events
+}
+
+/// The descriptor to wait on, or -1 once the socket is gone.
+pub fn Events.fd(e: Events) -> i32 {
+    e.fd
+}
+
+pub fn Events.close(mut e: Events) needs { std.os.Libc } {
+    sys.close(e.fd)
+    e.fd = -1
+}
+
+/// Read whatever has arrived. Call only when the descriptor is readable.
+pub fn Events.read(mut e: Events, mut scratch: std.bytes.Bytes) -> Vec<Event> needs { std.os.Libc } {
+    let found = Vec.new<Event>()
+    if e.fd < 0 { return move found }
+    let room = scratch.slice_mut(0, 65536)
+    let n = std.os.Libc.read(e.fd, mut room) catch {
+        std.os.Errno { code } => {
+            if code != sys.EINTR && !sys.would_block(code) { e.close() }
+            return move found
+        }
+    }
+    if n == 0i64 {
+        e.close()
+        return move found
+    }
+    e.buffer.push_bytes(scratch.view_range(0, n.to_u64()))
+    let start: u64 = 0
+    let length = e.buffer.len()
+    while true {
+        let data = e.buffer.view_of()
+        let end = std.bytes.find_byte(data, start, length, '\n')
+        if end == length { break }
+        let stop = if end > start && data[end - 1] == '\r' { end - 1 } else { end }
+        if !e.overlong {
+            let line = data[start..stop]
+            let valid = (try std.bytes.validate_utf8(line)).is_ok()
+            if valid && parse_event(std.text.from_utf8_lossy(line)) is .Some(event) {
+                found.push(move event)
+            }
+        }
+        e.overlong = false
+        start = end + 1
+    }
+    e.buffer.consume(start)
+    if e.buffer.len() > MAX_EVENT {
+        e.buffer.clear()
+        e.overlong = true
+    }
+    move found
+}

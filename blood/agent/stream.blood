@@ -1,0 +1,374 @@
+namespace stream
+
+// Selected-window streaming over stdin and stdout: one loop serving the
+// consumer, the compositor, Hyprland's event socket and termination signals.
+
+const FRAME_NS: u64 = 33000000
+const TICK_MS: i32 = 5
+const STDIN: i32 = 0
+const STDOUT: i32 = 1
+const F_GETFL: i32 = 3
+const F_SETFL: i32 = 4
+/// Stop reading while this much consumer input is still unprocessed.
+const MAX_INBOX: u64 = 2162688
+
+priv struct Stream {
+    hyprland: hypr.Hyprland
+    wayland: wayland.Session
+    allow_input: bool
+    input: input.State
+    events: hypr.Events
+    consumer: transport.Consumer
+    out: transport.Outbox
+    inbox: std.bytes.Bytes
+    eof: bool
+    address: u64
+    window: u32
+    title: str
+    hidden: bool
+    failures: u32
+    last_capture: u64
+}
+
+/// Whether the stream goes on, has ended, or must first deliver `Destroy`.
+priv enum Step {
+    Go
+    Done
+    Destroyed
+}
+
+priv fn output_closed() -> sys.Failed {
+    sys.Failed { reason: "output transport closed" }
+}
+
+priv fn Stream.release(mut s: Stream) needs { std.sys.Clock } {
+    if s.allow_input {
+        s.input.release(mut s.wayland)
+    }
+}
+
+/// Release held input and send it, ignoring a compositor that has gone.
+priv fn Stream.abandon_input(mut s: Stream) needs { sys.Shim, std.sys.Clock } {
+    s.release()
+    let _ = try s.wayland.flush()
+}
+
+/// Write as much pending output as the consumer will take without blocking.
+priv fn Stream.write(mut s: Stream) needs { std.os.Libc } fails { sys.Failed } {
+    while s.out.pending() {
+        let written = std.os.Libc.write(STDOUT, s.out.next()) catch {
+            std.os.Errno { code } => {
+                if code == sys.EINTR { continue }
+                if sys.would_block(code) { return }
+                fail output_closed()
+            }
+        }
+        s.out.advance(written.to_u64())
+    }
+}
+
+priv fn Stream.publish(mut s: Stream, move message: protocol.Message) fails { sys.Failed } {
+    let update = std.bytes.Bytes.new()
+    transport.encode(s.consumer.generation, transport.WINDOW, message, mut update)?
+    s.out.publish(update)
+}
+
+priv fn Stream.perform(mut s: Stream, command: transport.Command) -> bool needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    match command {
+        .Nothing => ()
+        .Release => return true
+        .Resize { width, height } => s.hyprland.resize_window(s.address, width, height)?
+        .Inject(event) => if s.allow_input {
+            try { s.input.apply(s.hyprland, mut s.wayland, event)? } catch {
+                sys.Failed { reason } => {
+                    s.abandon_input()
+                    fail sys.Failed { reason: reason.clone() }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Apply up to 32 consumer packets. Returns whether input must be released and
+/// whether the consumer closed the stream.
+priv fn Stream.receive(mut s: Stream) -> (bool, bool) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let release = false
+    for _ in 0..32 {
+        let scanned = protocol.scan(s.inbox.view_of(), s.eof, protocol.MAX_CLIPBOARD.to_u32()) catch {
+            protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked =>
+                fail sys.Failed { reason: transport.framing_error(s.inbox.view_of()) }
+        }
+        match scanned {
+            .Ready { packet, consumed } => {
+                s.inbox.consume(consumed)
+                let command = s.consumer.receive(packet)?
+                if s.perform(command)? { release = true }
+            }
+            .Empty => return (release, true)
+            .Incomplete => break
+        }
+    }
+    (release, false)
+}
+
+priv fn Stream.destroyed(mut s: Stream) -> Step fails { sys.Failed } {
+    s.publish(.Destroy)?
+    .Destroyed
+}
+
+priv fn Stream.hyprland_events(mut s: Stream, move events: Vec<hypr.Event>) -> Step needs { sys.Shim, std.sys.Clock } fails { sys.Failed } {
+    for event in events {
+        match event {
+            .Closed(address) => if address == s.address {
+                s.abandon_input()
+                return s.destroyed()?
+            }
+            .Title { address, title } => if address == s.address {
+                s.title = transport.bounded_title(title.clone())
+            }
+        }
+    }
+    .Go
+}
+
+/// A capture failed: the window closed, was hidden, or the compositor refused.
+priv fn Stream.capture_failed(mut s: Stream) -> Step needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    s.failures = std.num.min(s.failures + 1, 255)
+    let .Some(client) = s.hyprland.window(s.window)? else {
+        s.release()
+        return s.destroyed()?
+    }
+    if !client.is_listed() {
+        s.hidden = true
+        s.failures = 0
+        s.release()
+        if s.consumer.negotiated {
+            s.publish(.Pause)?
+        }
+    } else if s.failures >= 3 {
+        fail sys.Failed { reason: "Hyprland failed to capture selected window" }
+    }
+    .Go
+}
+
+priv fn Stream.check_hidden(mut s: Stream) -> Step needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let .Some(client) = s.hyprland.window(s.window)? else {
+        s.release()
+        return s.destroyed()?
+    }
+    if client.is_listed() {
+        s.hidden = false
+        s.last_capture = 0
+    }
+    .Go
+}
+
+/// One turn of the loop, in the order the previous agent worked.
+priv fn Stream.turn(mut s: Stream, mut scratch: std.bytes.Bytes, mut arrived: Vec<hypr.Event>, signals: i32) -> Step needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    s.write()?
+    let (release, closed) = s.receive()?
+    if closed { return .Done }
+    let step = s.hyprland_events(std.mem.replace(mut arrived, Vec.new<hypr.Event>()))?
+    if !(step is .Go) { return step }
+    if release { s.release() }
+
+    if s.consumer.input_allowed() && s.input.needs_focus() && s.hyprland.active_address()? != .Some(s.address) {
+        s.release()
+    }
+    let now = std.sys.Clock.now()
+    if s.consumer.negotiated && !s.consumer.paused && !s.hidden && !s.wayland.capturing() &&
+        now >= s.last_capture + FRAME_NS {
+        s.last_capture = now
+        s.wayland.start_capture(s.window)
+    }
+    s.wayland.flush()?
+
+    let reading: i32 = if !s.eof && s.inbox.len() < MAX_INBOX { STDIN } else { -1 }
+    let writing: i32 = if s.out.pending() { STDOUT } else { -1 }
+    let ready = sys.poll(
+        [reading, s.wayland.fd(), s.events.fd(), writing, signals],
+        [sys.POLLIN, sys.POLLIN, sys.POLLIN, sys.POLLOUT, sys.POLLIN],
+        TICK_MS,
+    )?
+    if (ready & 1) != 0 {
+        let room = scratch.slice_mut(0, 65536)
+        let count = std.os.Libc.read(STDIN, mut room) catch {
+            std.os.Errno { code } => {
+                if code != sys.EINTR && !sys.would_block(code) {
+                    fail sys.os_error(code)
+                }
+                -1i64
+            }
+        }
+        if count == 0i64 {
+            s.eof = true
+        } else if count > 0i64 {
+            s.inbox.push_bytes(scratch.view_range(0, count.to_u64()))
+        }
+    }
+    if (ready & 4) != 0 {
+        arrived = s.events.read(mut scratch)
+    }
+    if (ready & 2) != 0 {
+        try { s.wayland.pump(mut scratch)? } catch {
+            sys.Failed { reason } => {
+                s.abandon_input()
+                fail sys.Failed { reason: reason.clone() }
+            }
+        }
+    }
+    if s.wayland.take_failed() {
+        let step = s.capture_failed()?
+        if !(step is .Go) { return step }
+    }
+    if s.hidden {
+        let step = s.check_hidden()?
+        if !(step is .Go) { return step }
+    }
+    if s.wayland.take_frame() is .Some(frame) {
+        if s.consumer.negotiated && !s.consumer.paused && !s.hidden {
+            s.failures = 0
+            let update = std.bytes.Bytes.new()
+            let window = protocol.Message.Window { width: frame.width, height: frame.height, title: s.title.clone() }
+            transport.encode(s.consumer.generation, transport.WINDOW, window, mut update)?
+            let pixels = protocol.Message.Frame { width: frame.width, height: frame.height, rgba: frame.rgba.clone() }
+            transport.encode(s.consumer.generation, transport.WINDOW, pixels, mut update)?
+            s.out.publish(update)
+        }
+    }
+    .Go
+}
+
+/// Deliver the terminal state when possible, but never hang on a stalled
+/// consumer.
+priv fn Stream.drain(mut s: Stream) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let deadline = std.sys.Clock.now() + transport.DRAIN_NS
+    while true {
+        s.write()?
+        if !s.out.pending() { return }
+        if std.sys.Clock.now() >= deadline {
+            fail sys.Failed { reason: "output transport stalled during shutdown" }
+        }
+        let _ = sys.poll([STDOUT], [sys.POLLOUT], TICK_MS)?
+    }
+}
+
+/// Returns the termination signal that ended the stream, if one did.
+priv fn Stream.serve(mut s: Stream, watcher: std.sys.SignalWatcher) -> Option<std.sys.Signal> needs { sys.Shim, std.os.Libc, std.sys.Clock, std.sys.Signals } fails { sys.Failed } {
+    let signals = match std.sys.Signals.poll_fd(watcher) {
+        .Some(fd) => fd.raw_fd()
+        .None => -1
+    }
+    // Release whatever is still held however the stream ends.
+    defer s.abandon_input()
+    let scratch = std.bytes.Bytes.zeroed(65536)
+    let arrived = Vec.new<hypr.Event>()
+    while true {
+        let signal = std.sys.Signals.try_recv(watcher) catch {
+            std.sys.IoError { .. } => fail sys.Failed { reason: "cannot read termination signals" }
+        }
+        if signal is .Some(_) { return signal }
+        match s.turn(mut scratch, mut arrived, signals)? {
+            .Go => ()
+            .Done => break
+            .Destroyed => {
+                s.drain()?
+                break
+            }
+        }
+    }
+    .None
+}
+
+/// Termination signals to watch. One ignored at startup stays ignored.
+priv fn watched_signals() -> Vec<std.sys.Signal> needs { sys.Shim } {
+    let watched = Vec.new<std.sys.Signal>()
+    if sys.Shim.wb_ignored(1) == 0 { watched.push(std.sys.Signal.Hup) }
+    if sys.Shim.wb_ignored(2) == 0 { watched.push(std.sys.Signal.Int) }
+    if sys.Shim.wb_ignored(3) == 0 { watched.push(std.sys.Signal.Quit) }
+    if sys.Shim.wb_ignored(15) == 0 { watched.push(std.sys.Signal.Term) }
+    move watched
+}
+
+priv fn signal_number(signal: std.sys.Signal) -> i32 {
+    match signal {
+        .Hup => 1
+        .Int => 2
+        .Quit => 3
+        _ => 15
+    }
+}
+
+priv fn restore(fd: i32, flags: i32) needs { std.os.Libc } {
+    let _ = std.os.Libc.fcntl(fd, F_SETFL, flags) catch {
+        // The descriptor is already gone; there is nothing left to restore.
+        std.os.Errno { .. } => 0
+    }
+}
+
+priv fn set_nonblocking(fd: i32) -> i32 needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+    try {
+        let flags = std.os.Libc.fcntl(fd, F_GETFL, 0)?
+        std.os.fcntl_nonblocking(fd, true)?
+        flags
+    } catch {
+        std.os.Errno { code } => fail sys.os_error(code)
+    }
+}
+
+/// Stream one window until EOF, its destruction or a termination signal. The
+/// result is the number of the signal to die by.
+pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, generation: u64, allow_input: bool) -> Option<i32> needs { sys.Shim, std.os.Libc, std.sys.Clock, std.sys.Signals } fails { sys.Failed } {
+    if !target.is_listed() {
+        fail sys.Failed { reason: "selected Hyprland window is not mapped" }
+    }
+    let address = hypr.parse_address(target.address)?
+    let window = target.id()?
+    let session = wayland.Session.closed()
+    session.connect(display, allow_input)?
+    let offered = if allow_input {
+        protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_RESIZE
+    } else {
+        protocol.CAP_CAPTURE
+    }
+    let hello = std.bytes.Bytes.new()
+    transport.encode(generation, 0, .Hello { capabilities: offered }, mut hello)?
+    let events = hyprland.listen()
+    let s = Stream {
+        hyprland: hyprland
+        wayland: session
+        allow_input: allow_input
+        input: input.State.new(address, window, std.sys.Clock.now())
+        events: events
+        consumer: transport.Consumer.new(generation, offered)
+        out: transport.Outbox.new(hello)
+        inbox: std.bytes.Bytes.new()
+        eof: false
+        address: address
+        window: window
+        title: transport.bounded_title(target.title.clone())
+        hidden: false
+        failures: 0
+        last_capture: 0
+    }
+    defer {
+        s.events.close()
+        s.wayland.close()
+    }
+    let watcher = std.sys.Signals.open(watched_signals()) catch {
+        std.sys.IoError { .. } => fail sys.Failed { reason: "cannot watch termination signals" }
+    }
+    defer {
+        let _ = try std.sys.Signals.close(move watcher)
+    }
+    let input_flags = set_nonblocking(STDIN)?
+    defer restore(STDIN, input_flags)
+    let output_flags = set_nonblocking(STDOUT)?
+    defer restore(STDOUT, output_flags)
+
+    if s.serve(watcher)? is .Some(signal) {
+        return .Some(signal_number(signal))
+    }
+    .None
+}

@@ -1,0 +1,57 @@
+namespace pixels
+
+pub const FORMAT_ARGB8888: u32 = 0
+pub const FORMAT_XRGB8888: u32 = 1
+
+/// The compositor's buffer layout for one frame, checked before allocating.
+@derive(Copy, Eq)
+pub struct Layout {
+    pub format: u32
+    pub width: u32
+    pub height: u32
+    pub stride: u32
+}
+
+/// Bytes of packed pixels, or the reason this layout cannot be captured.
+pub fn packed_size(l: Layout) -> u64 fails { sys.Failed } {
+    if !(l.format == FORMAT_ARGB8888 || l.format == FORMAT_XRGB8888) {
+        fail sys.Failed { reason: "unsupported wl_shm pixel format" }
+    }
+    if l.width == 0 || l.height == 0 || l.width > 16384 || l.height > 16384 {
+        fail sys.Failed { reason: "invalid frame dimensions" }
+    }
+    let row = l.width.to_u64() * 4
+    let size = row * l.height.to_u64()
+    if size > (protocol.MAX_PAYLOAD - 8).to_u64() {
+        fail sys.Failed { reason: "frame exceeds payload limit" }
+    }
+    if l.stride.to_u64() < row {
+        fail sys.Failed { reason: "frame stride is too small" }
+    }
+    size
+}
+
+/// Convert wl_shm ARGB8888 or XRGB8888 rows to packed opaque RGBA8.
+pub fn convert(l: Layout, y_invert: bool, data: [u8]) -> Vec<u8> fails { sys.Failed } {
+    let size = packed_size(l)?
+    let stride = l.stride.to_u64()
+    let height = l.height.to_u64()
+    let row_bytes = l.width.to_u64() * 4
+    if stride * height > data.len() {
+        fail sys.Failed { reason: "frame buffer is truncated" }
+    }
+    let rgba = Vec.filled<u8>(size, 0)
+    for row in 0..height {
+        let source_row = if y_invert { height - 1 - row } else { row }
+        let source = data[source_row * stride..source_row * stride + row_bytes]
+        let at = row * row_bytes
+        let column: u64 = 0
+        while column < row_bytes {
+            // Little-endian compositor pixels are B, G, R, unused or alpha.
+            let pixel = source.load_u32_le(column)
+            rgba.put_u32_le(at + column, ((pixel >> 16) & 0xff) | (pixel & 0xff00) | ((pixel & 0xff) << 16) | 0xff000000)
+            column += 4
+        }
+    }
+    move rgba
+}

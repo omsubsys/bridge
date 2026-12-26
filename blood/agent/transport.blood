@@ -1,0 +1,157 @@
+namespace transport
+
+// The consumer side of one stream: framing, the handshake, negotiated
+// capabilities and pause state, and the output with its single queued update.
+
+/// The only window identity this transport ever offers.
+pub const WINDOW: u64 = 1
+/// Delivering the last update may take this long before the agent gives up.
+pub const DRAIN_NS: u64 = 2000000000
+
+/// What an accepted consumer packet asks for.
+pub enum Command {
+    Nothing
+    Release
+    Resize { width: u32, height: u32 }
+    Inject(protocol.Input)
+}
+
+pub struct Consumer {
+    pub generation: u64
+    priv offered: u32
+    priv accepted: u32
+    pub negotiated: bool
+    pub paused: bool
+}
+
+pub fn Consumer.new(generation: u64, offered: u32) -> Consumer {
+    Consumer { generation: generation, offered: offered, accepted: 0, negotiated: false, paused: false }
+}
+
+pub fn Consumer.input_allowed(c: Consumer) -> bool {
+    c.negotiated && (c.accepted & protocol.CAP_INPUT) != 0
+}
+
+priv fn refused(reason: str) -> sys.Failed {
+    sys.Failed { reason: reason.clone() }
+}
+
+/// Apply one consumer packet. Anything unexpected ends the transport.
+pub fn Consumer.receive(mut c: Consumer, packet: protocol.Packet) -> Command fails { sys.Failed } {
+    if packet.generation != c.generation {
+        fail refused("stale transport generation")
+    }
+    let message = protocol.Message.decode(packet) catch {
+        protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked =>
+            fail refused("invalid message payload")
+    }
+    if !c.negotiated {
+        let handshake = if message is .Hello { capabilities } {
+            packet.window == 0 && (capabilities & protocol.CAP_CAPTURE) != 0 && (capabilities | c.offered) == c.offered
+        } else {
+            false
+        }
+        if !handshake {
+            fail refused("expected compatible consumer handshake")
+        }
+        if message is .Hello { capabilities } {
+            c.accepted = capabilities
+        }
+        c.negotiated = true
+        return .Nothing
+    }
+    if packet.window != WINDOW {
+        fail refused("stale window identity")
+    }
+    match message {
+        .Resize { width, height } if (c.accepted & protocol.CAP_RESIZE) != 0 && !c.paused =>
+            .Resize { width: width, height: height }
+        .Pause => {
+            c.paused = true
+            .Release
+        }
+        .Resume => {
+            c.paused = false
+            .Nothing
+        }
+        .Input(input) if (c.accepted & protocol.CAP_INPUT) != 0 && (!c.paused || input is .ReleaseAll) =>
+            .Inject(input)
+        _ => fail refused("invalid consumer message or unavailable capability")
+    }
+}
+
+/// Name what is wrong with bytes that are not a valid consumer packet.
+pub fn framing_error(data: [u8]) -> str {
+    if data.len() < 32 { return "failed to fill whole buffer" }
+    if data.load_u32_le(0) != 0x4d414553 || data.load_u16_le(4) != 1 || data.load_u32_le(12) != 0 {
+        return "unsupported protocol header"
+    }
+    let kind = data.load_u16_le(6)
+    if kind < 1 || kind > 10 { return "unknown message kind" }
+    let size = data.load_u32_le(8).to_u64()
+    if size > protocol.MAX_CLIPBOARD { return "oversized payload" }
+    if data.load_u64_le(16) == 0 { return "invalid generation or oversized payload" }
+    if data.load_u64_le(24) == 0 && kind != 1 && kind != 8 { return "window identity must be nonzero" }
+    if size != 0 && (kind == 3 || kind == 6 || kind == 7) { return "control packet must be empty" }
+    if data.len() < 32 + size { return "failed to fill whole buffer" }
+    if kind == 4 {
+        if size < 8 { return "missing frame dimensions" }
+        return "invalid frame dimensions or pixel length"
+    }
+    "invalid message payload"
+}
+
+/// Output to a consumer that may be slow. At most one update waits behind the
+/// one being written, and a newer one replaces it.
+pub struct Outbox {
+    priv current: std.bytes.Bytes
+    /// Bytes of `current` already written.
+    priv sent: u64
+    priv queued: Option<std.bytes.Bytes>
+}
+
+pub fn Outbox.new(move first: std.bytes.Bytes) -> Outbox {
+    Outbox { current: first, sent: 0, queued: .None }
+}
+
+pub fn Outbox.publish(mut o: Outbox, move update: std.bytes.Bytes) {
+    o.queued = .Some(update)
+}
+
+pub fn Outbox.pending(o: Outbox) -> bool {
+    o.sent < o.current.len() || o.queued.is_some()
+}
+
+/// The bytes to write next, or nothing.
+pub fn Outbox.next(mut o: Outbox) -> [u8] {
+    if o.sent == o.current.len() {
+        if std.mem.take(mut o.queued) is .Some(update) {
+            o.current = update
+            o.sent = 0
+        }
+    }
+    o.current.view_range(o.sent, std.num.min(o.current.len(), o.sent + 1048576))
+}
+
+pub fn Outbox.advance(mut o: Outbox, written: u64) {
+    o.sent += written
+}
+
+/// Encode consumer-bound messages for one window identity.
+pub fn encode(generation: u64, window: u64, move message: protocol.Message, mut out: std.bytes.Bytes) fails { sys.Failed } {
+    try {
+        message.packet(generation, window)?.write(mut out)?
+    } catch {
+        protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked =>
+            fail refused("invalid message payload")
+    }
+}
+
+/// Titles longer than the wire limit are cut at a character boundary.
+pub fn bounded_title(move title: str) -> str {
+    if title.len() <= protocol.MAX_TEXT {
+        return title
+    }
+    let at = std.text.floor_char_boundary(title, protocol.MAX_TEXT)
+    title[..at].clone()
+}

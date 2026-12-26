@@ -1,0 +1,205 @@
+namespace input
+
+// Held input for one transport. Keysyms are level-zero keysyms with explicit
+// modifier keys, the same contract as the X11 agent.
+
+priv struct Held {
+    keysym: u32
+    code: u32
+}
+
+pub struct State {
+    priv address: u64
+    priv window: u32
+    /// Held keys in ascending keysym order.
+    priv keys: Vec<Held>
+    /// Held core buttons 1 to 3, ascending.
+    priv buttons: Vec<u8>
+    priv position: Option<(u32, u32)>
+    priv locked: u32
+    priv started: u64
+}
+
+pub fn State.new(address: u64, window: u32, started: u64) -> State {
+    State {
+        address: address
+        window: window
+        keys: Vec.new<Held>()
+        buttons: Vec.new<u8>()
+        position: .None
+        locked: 0
+        started: started
+    }
+}
+
+priv fn State.time(s: State) -> u32 needs { std.sys.Clock } {
+    ((std.sys.Clock.now() - s.started) / 1000000).to_u32()
+}
+
+priv fn State.focused(s: State, h: hypr.Hyprland) -> bool needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    h.active_address()? == .Some(s.address)
+}
+
+/// Whether anything is held that must be released if focus is lost.
+pub fn State.needs_focus(s: State) -> bool {
+    !s.keys.is_empty() || !s.buttons.is_empty()
+}
+
+priv fn State.depressed(s: State) -> u32 {
+    let mask: u32 = 0
+    for held in s.keys {
+        mask |= keymap.depressed_mask(held.keysym)
+    }
+    mask
+}
+
+priv fn linux_button(button: u8) -> u32 {
+    match button {
+        1 => 0x110
+        2 => 0x112
+        _ => 0x111
+    }
+}
+
+pub fn State.release(mut s: State, mut w: wayland.Session) needs { std.sys.Clock } {
+    let time = s.time()
+    for held in s.keys {
+        w.key(time, held.code + 8, false)
+    }
+    for button in s.buttons {
+        w.button(time, linux_button(button), false)
+    }
+    if !s.buttons.is_empty() {
+        w.pointer_frame()
+    }
+    s.keys.clear()
+    s.buttons.clear()
+    s.position = .None
+    w.modifiers(s.depressed(), s.locked)
+}
+
+priv fn State.local_window(s: State, h: hypr.Hyprland, x: u32, y: u32) -> hypr.Client needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let .Some(client) = h.window(s.window)? else {
+        fail sys.Failed { reason: "selected window vanished" }
+    }
+    if x >= client.pixel_width()? || y >= client.pixel_height()? {
+        fail sys.Failed { reason: "pointer outside window" }
+    }
+    move client
+}
+
+priv fn State.warp(s: State, h: hypr.Hyprland, x: u32, y: u32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let client = s.local_window(h, x, y)?
+    let max: i64 = std.i64.MAX
+    if client.x > max - x.to_i64() || client.y > max - y.to_i64() {
+        fail sys.Failed { reason: "pointer coordinate overflow" }
+    }
+    h.move_cursor(client.x + x.to_i64(), client.y + y.to_i64())?
+}
+
+priv fn State.motion(mut s: State, h: hypr.Hyprland, x: u32, y: u32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let _ = s.local_window(h, x, y)?
+    s.position = .Some((x, y))
+    let focused = s.focused(h)?
+    if !focused && s.buttons.is_empty() { return }
+    s.warp(h, x, y)?
+}
+
+priv fn State.click(mut s: State, h: hypr.Hyprland, mut w: wayland.Session, button: u8, pressed: bool) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    if button < 1 || button > 5 {
+        fail sys.Failed { reason: "only core buttons 1 through 5 are supported" }
+    }
+    if button > 3 {
+        if pressed {
+            // 15 units up or down, in 24.8 fixed point.
+            w.scroll(s.time(), if button == 4 { -3840 } else { 3840 })
+            w.pointer_frame()
+        }
+        return
+    }
+    if pressed {
+        if !s.focused(h)? {
+            h.focus_window(s.address)?
+        }
+        let .Some((x, y)) = s.position else {
+            fail sys.Failed { reason: "pointer position unknown before button press" }
+        }
+        s.warp(h, x, y)?
+        if h.active_address()? != .Some(s.address) {
+            fail sys.Failed { reason: "selected window is not focused" }
+        }
+        w.button(s.time(), linux_button(button), true)
+        w.pointer_frame()
+        if !s.buttons.contains(button) {
+            s.buttons.push(button)
+            s.buttons.sort()
+        }
+    } else {
+        if s.buttons.contains(button) {
+            s.buttons.retain { b => b != button }
+            w.button(s.time(), linux_button(button), false)
+            w.pointer_frame()
+        }
+    }
+}
+
+priv fn State.held(s: State, keysym: u32) -> Option<u64> {
+    for i in 0..s.keys.len() {
+        if s.keys[i].keysym == keysym { return .Some(i) }
+    }
+    .None
+}
+
+/// Record a new press, keeping the list ordered by keysym.
+priv fn State.hold(mut s: State, keysym: u32, code: u32) {
+    let keys = Vec.new<Held>()
+    let placed = false
+    for held in s.keys {
+        if !placed && keysym < held.keysym {
+            keys.push(Held { keysym: keysym, code: code })
+            placed = true
+        }
+        keys.push(Held { keysym: held.keysym, code: held.code })
+    }
+    if !placed {
+        keys.push(Held { keysym: keysym, code: code })
+    }
+    s.keys = keys
+}
+
+priv fn State.press(mut s: State, h: hypr.Hyprland, mut w: wayland.Session, keysym: u32, pressed: bool) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    if !s.focused(h)? {
+        s.release(mut w)
+        return
+    }
+    if keysym == 0 {
+        fail sys.Failed { reason: "invalid keysym" }
+    }
+    let code: u32 = 0
+    if s.held(keysym) is .Some(at) {
+        code = s.keys[at].code
+    } else {
+        if !pressed { return }
+        let .Some(found) = keymap.keycode(keysym) else {
+            fail sys.Failed { reason: "keysym has no level-zero keycode" }
+        }
+        code = found
+        s.locked ^= keymap.locked_mask(keysym)
+        s.hold(keysym, code)
+    }
+    w.key(s.time(), code + 8, pressed)
+    w.modifiers(s.depressed(), s.locked)
+    if !pressed {
+        s.keys.retain { held => held.keysym != keysym }
+        w.modifiers(s.depressed(), s.locked)
+    }
+}
+
+pub fn State.apply(mut s: State, h: hypr.Hyprland, mut w: wayland.Session, event: protocol.Input) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    match event {
+        .ReleaseAll => s.release(mut w)
+        .Motion { x, y } => s.motion(h, x, y)?
+        .Button { button, pressed } => s.click(h, mut w, button, pressed)?
+        .Key { keysym, pressed } => s.press(h, mut w, keysym, pressed)?
+    }
+}

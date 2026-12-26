@@ -26,6 +26,18 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  blood:
+    name: Blood agent and protocol (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v6
+      - run: sh scripts/test-blood-e2e.sh
+
   release:
     name: Publish Linux release
     if: startsWith(github.ref, 'refs/tags/v')

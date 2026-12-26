@@ -1,0 +1,1002 @@
+namespace keymap
+
+// Generated once from the previous Rust agent, which parsed a US pc105 XKB
+// keymap with wayland-keyboard 0.3 and sent its re-serialisation. These are the
+// same bytes and the same level-zero keysym table.
+
+/// Level-zero keysyms in ascending order, and the evdev code of each.
+const KEYSYMS: [u32; 98] = [8, 9, 10, 13, 27, 32, 39, 40, 41, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 61, 91, 92, 93, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 127, 177, 65288, 65289, 65293, 65299, 65300, 65307, 65360, 65361, 65362, 65363, 65364, 65365, 65366, 65367, 65377, 65379, 65383, 65407, 65470, 65471, 65472, 65473, 65474, 65475, 65476, 65477, 65478, 65479, 65480, 65481, 65505, 65506, 65507, 65508, 65509, 65513, 65514, 65515, 65516, 65535]
+const CODES: [u32; 98] = [14, 15, 101, 28, 1, 57, 40, 179, 180, 51, 12, 52, 53, 11, 2, 3, 4, 5, 6, 7, 8, 9, 10, 39, 86, 13, 26, 43, 27, 41, 30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44, 111, 118, 14, 15, 28, 119, 70, 1, 102, 105, 103, 106, 108, 104, 109, 107, 99, 110, 127, 69, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88, 42, 54, 29, 97, 58, 56, 100, 125, 126, 111]
+
+pub fn xkb() -> str {
+    r#"xkb_keymap {
+xkb_keycodes "wkb" {
+	minimum = 8;
+	maximum = 255;
+	<I009> = 9;
+	<I010> = 10;
+	<I011> = 11;
+	<I012> = 12;
+	<I013> = 13;
+	<I014> = 14;
+	<I015> = 15;
+	<I016> = 16;
+	<I017> = 17;
+	<I018> = 18;
+	<I019> = 19;
+	<I020> = 20;
+	<I021> = 21;
+	<I022> = 22;
+	<I023> = 23;
+	<I024> = 24;
+	<I025> = 25;
+	<I026> = 26;
+	<I027> = 27;
+	<I028> = 28;
+	<I029> = 29;
+	<I030> = 30;
+	<I031> = 31;
+	<I032> = 32;
+	<I033> = 33;
+	<I034> = 34;
+	<I035> = 35;
+	<I036> = 36;
+	<I037> = 37;
+	<I038> = 38;
+	<I039> = 39;
+	<I040> = 40;
+	<I041> = 41;
+	<I042> = 42;
+	<I043> = 43;
+	<I044> = 44;
+	<I045> = 45;
+	<I046> = 46;
+	<I047> = 47;
+	<I048> = 48;
+	<I049> = 49;
+	<I050> = 50;
+	<I051> = 51;
+	<I052> = 52;
+	<I053> = 53;
+	<I054> = 54;
+	<I055> = 55;
+	<I056> = 56;
+	<I057> = 57;
+	<I058> = 58;
+	<I059> = 59;
+	<I060> = 60;
+	<I061> = 61;
+	<I062> = 62;
+	<I063> = 63;
+	<I064> = 64;
+	<I065> = 65;
+	<I066> = 66;
+	<I067> = 67;
+	<I068> = 68;
+	<I069> = 69;
+	<I070> = 70;
+	<I071> = 71;
+	<I072> = 72;
+	<I073> = 73;
+	<I074> = 74;
+	<I075> = 75;
+	<I076> = 76;
+	<I077> = 77;
+	<I078> = 78;
+	<I079> = 79;
+	<I080> = 80;
+	<I081> = 81;
+	<I082> = 82;
+	<I083> = 83;
+	<I084> = 84;
+	<I085> = 85;
+	<I086> = 86;
+	<I087> = 87;
+	<I088> = 88;
+	<I089> = 89;
+	<I090> = 90;
+	<I091> = 91;
+	<I092> = 92;
+	<I094> = 94;
+	<I095> = 95;
+	<I096> = 96;
+	<I098> = 98;
+	<I099> = 99;
+	<I104> = 104;
+	<I105> = 105;
+	<I106> = 106;
+	<I107> = 107;
+	<I108> = 108;
+	<I109> = 109;
+	<I110> = 110;
+	<I111> = 111;
+	<I112> = 112;
+	<I113> = 113;
+	<I114> = 114;
+	<I115> = 115;
+	<I116> = 116;
+	<I117> = 117;
+	<I118> = 118;
+	<I119> = 119;
+	<I121> = 121;
+	<I122> = 122;
+	<I123> = 123;
+	<I124> = 124;
+	<I125> = 125;
+	<I126> = 126;
+	<I127> = 127;
+	<I129> = 129;
+	<I131> = 131;
+	<I133> = 133;
+	<I134> = 134;
+	<I135> = 135;
+	<I148> = 148;
+	<I150> = 150;
+	<I151> = 151;
+	<I163> = 163;
+	<I166> = 166;
+	<I167> = 167;
+	<I171> = 171;
+	<I172> = 172;
+	<I173> = 173;
+	<I174> = 174;
+	<I180> = 180;
+	<I187> = 187;
+	<I188> = 188;
+	<I203> = 203;
+	<I204> = 204;
+	<I205> = 205;
+	<I206> = 206;
+	<I207> = 207;
+	<I208> = 208;
+	<I209> = 209;
+	<I213> = 213;
+	<I215> = 215;
+	<I218> = 218;
+	<I223> = 223;
+	<I232> = 232;
+	<I233> = 233;
+	<I237> = 237;
+	<I238> = 238;
+	indicator 1 = "Caps Lock";
+	indicator 2 = "Num Lock";
+	indicator 3 = "Scroll Lock";
+};
+
+xkb_types "wkb" {
+	virtual_modifiers NumLock,Alt,LevelThree,LevelFive;
+
+	type "ONE_LEVEL" {
+		modifiers= none;
+		level_name[Level1]= "Any";
+	};
+	type "TWO_LEVEL" {
+		modifiers= Shift;
+		map[Shift]= Level2;
+		level_name[Level1]= "Base";
+		level_name[Level2]= "Shift";
+	};
+	type "ALPHABETIC" {
+		modifiers= Shift+Lock;
+		map[Shift]= Level2;
+		map[Lock]= Level2;
+		level_name[Level1]= "Base";
+		level_name[Level2]= "Shift";
+	};
+	type "FOUR_LEVEL" {
+		modifiers= Shift+LevelThree;
+		map[Shift]= Level2;
+		map[LevelThree]= Level3;
+		map[Shift+LevelThree]= Level4;
+		level_name[Level1]= "Base";
+		level_name[Level2]= "Shift";
+		level_name[Level3]= "Alt Base";
+		level_name[Level4]= "Shift Alt";
+	};
+	type "FOUR_LEVEL_SEMIALPHABETIC" {
+		modifiers= Shift+Lock+LevelThree;
+		map[Shift]= Level2;
+		map[Lock]= Level2;
+		map[LevelThree]= Level3;
+		map[Shift+LevelThree]= Level4;
+		map[Lock+LevelThree]= Level3;
+		map[Shift+Lock+LevelThree]= Level4;
+		preserve[Lock+LevelThree]= Lock;
+		preserve[Shift+Lock+LevelThree]= Lock;
+		level_name[Level1]= "Base";
+		level_name[Level2]= "Shift";
+		level_name[Level3]= "Alt Base";
+		level_name[Level4]= "Shift Alt";
+	};
+	type "EIGHT_LEVEL" {
+		modifiers= Shift+LevelThree+LevelFive;
+		map[Shift]= Level2;
+		map[LevelThree]= Level3;
+		map[Shift+LevelThree]= Level4;
+		map[LevelFive]= Level5;
+		map[Shift+LevelFive]= Level6;
+		map[LevelThree+LevelFive]= Level7;
+		map[Shift+LevelThree+LevelFive]= Level8;
+		level_name[Level1]= "Base";
+		level_name[Level2]= "Shift";
+		level_name[Level3]= "Alt Base";
+		level_name[Level4]= "Shift Alt";
+		level_name[Level5]= "X1";
+		level_name[Level6]= "X2";
+		level_name[Level7]= "X3";
+		level_name[Level8]= "X4";
+	};
+};
+xkb_compat "wkb" {
+	virtual_modifiers NumLock,Alt,LevelThree,LevelFive;
+
+	interpret Any+AnyOf(all) {
+		action= SetMods(modifiers=modMapMods,clearLocks);
+	};
+	interpret Shift_L+AnyOf(all) {
+		action= SetMods(modifiers=Shift,clearLocks);
+	};
+	interpret Shift_R+AnyOf(all) {
+		action= SetMods(modifiers=Shift,clearLocks);
+	};
+	interpret Caps_Lock+AnyOf(all) {
+		action= LockMods(modifiers=Lock);
+	};
+	interpret Num_Lock+AnyOf(all) {
+		action= LockMods(modifiers=NumLock);
+	};
+	interpret Control_L+AnyOf(all) {
+		action= SetMods(modifiers=Control,clearLocks);
+	};
+	interpret Control_R+AnyOf(all) {
+		action= SetMods(modifiers=Control,clearLocks);
+	};
+	interpret Alt_L+AnyOf(all) {
+		action= SetMods(modifiers=Alt,clearLocks);
+	};
+	interpret Super_L+AnyOf(all) {
+		action= SetMods(modifiers=Mod4,clearLocks);
+	};
+	interpret Super_R+AnyOf(all) {
+		action= SetMods(modifiers=Mod4,clearLocks);
+	};
+	interpret ISO_Level3_Shift+AnyOf(all) {
+		action= SetMods(modifiers=LevelThree,clearLocks);
+	};
+	interpret Scroll_Lock+AnyOf(all) {
+		action= LockMods(modifiers=Mod3);
+	};
+
+	indicator "Caps Lock" {
+		modifiers= Lock;
+	};
+	indicator "Num Lock" {
+		modifiers= NumLock;
+	};
+	indicator "Scroll Lock" {
+		modifiers= Mod3;
+	};
+};
+xkb_symbols "wkb" {
+	name[1]= "English (US)";
+	key <I009> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Escape ],
+		repeat=Yes
+	};
+	key <I010> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x01000031, 0x01000021 ],
+		repeat=Yes
+	};
+	key <I011> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x01000032, 0x01000040 ],
+		repeat=Yes
+	};
+	key <I012> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x01000033, 0x01000023 ],
+		repeat=Yes
+	};
+	key <I013> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x01000034, 0x01000024 ],
+		repeat=Yes
+	};
+	key <I014> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x01000035, 0x01000025 ],
+		repeat=Yes
+	};
+	key <I015> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x01000036, 0x0100005e ],
+		repeat=Yes
+	};
+	key <I016> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x01000037, 0x01000026 ],
+		repeat=Yes
+	};
+	key <I017> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x01000038, 0x0100002a ],
+		repeat=Yes
+	};
+	key <I018> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x01000039, 0x01000028 ],
+		repeat=Yes
+	};
+	key <I019> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x01000030, 0x01000029 ],
+		repeat=Yes
+	};
+	key <I020> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x0100002d, 0x0100005f ],
+		repeat=Yes
+	};
+	key <I021> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x0100003d, 0x0100002b ],
+		repeat=Yes
+	};
+	key <I022> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ BackSpace, BackSpace ],
+		repeat=Yes
+	};
+	key <I023> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ Tab, Tab ],
+		repeat=Yes
+	};
+	key <I024> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000071, 0x01000051 ],
+		repeat=Yes
+	};
+	key <I025> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000077, 0x01000057 ],
+		repeat=Yes
+	};
+	key <I026> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000065, 0x01000045 ],
+		repeat=Yes
+	};
+	key <I027> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000072, 0x01000052 ],
+		repeat=Yes
+	};
+	key <I028> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000074, 0x01000054 ],
+		repeat=Yes
+	};
+	key <I029> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000079, 0x01000059 ],
+		repeat=Yes
+	};
+	key <I030> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000075, 0x01000055 ],
+		repeat=Yes
+	};
+	key <I031> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000069, 0x01000049 ],
+		repeat=Yes
+	};
+	key <I032> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x0100006f, 0x0100004f ],
+		repeat=Yes
+	};
+	key <I033> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000070, 0x01000050 ],
+		repeat=Yes
+	};
+	key <I034> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x0100005b, 0x0100007b ],
+		repeat=Yes
+	};
+	key <I035> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x0100005d, 0x0100007d ],
+		repeat=Yes
+	};
+	key <I036> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Return ],
+		repeat=Yes
+	};
+	key <I037> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Control_L ]
+	};
+	key <I038> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000061, 0x01000041 ],
+		repeat=Yes
+	};
+	key <I039> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000073, 0x01000053 ],
+		repeat=Yes
+	};
+	key <I040> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000064, 0x01000044 ],
+		repeat=Yes
+	};
+	key <I041> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000066, 0x01000046 ],
+		repeat=Yes
+	};
+	key <I042> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000067, 0x01000047 ],
+		repeat=Yes
+	};
+	key <I043> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000068, 0x01000048 ],
+		repeat=Yes
+	};
+	key <I044> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x0100006a, 0x0100004a ],
+		repeat=Yes
+	};
+	key <I045> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x0100006b, 0x0100004b ],
+		repeat=Yes
+	};
+	key <I046> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x0100006c, 0x0100004c ],
+		repeat=Yes
+	};
+	key <I047> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x0100003b, 0x0100003a ],
+		repeat=Yes
+	};
+	key <I048> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x01000027, 0x01000022 ],
+		repeat=Yes
+	};
+	key <I049> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x01000060, 0x0100007e ],
+		repeat=Yes
+	};
+	key <I050> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Shift_L ]
+	};
+	key <I051> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x0100005c, 0x0100007c ],
+		repeat=Yes
+	};
+	key <I052> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x0100007a, 0x0100005a ],
+		repeat=Yes
+	};
+	key <I053> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000078, 0x01000058 ],
+		repeat=Yes
+	};
+	key <I054> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000063, 0x01000043 ],
+		repeat=Yes
+	};
+	key <I055> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000076, 0x01000056 ],
+		repeat=Yes
+	};
+	key <I056> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x01000062, 0x01000042 ],
+		repeat=Yes
+	};
+	key <I057> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x0100006e, 0x0100004e ],
+		repeat=Yes
+	};
+	key <I058> {
+		type[group1]= "ALPHABETIC",
+		symbols[group1]= [ 0x0100006d, 0x0100004d ],
+		repeat=Yes
+	};
+	key <I059> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x0100002c, 0x0100003c ],
+		repeat=Yes
+	};
+	key <I060> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x0100002e, 0x0100003e ],
+		repeat=Yes
+	};
+	key <I061> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x0100002f, 0x0100003f ],
+		repeat=Yes
+	};
+	key <I062> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Shift_R ]
+	};
+	key <I063> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ 0x0100002a, 0x0100002a, 0x0100002a, 0x0100002a ],
+		repeat=Yes
+	};
+	key <I064> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ Alt_L, Meta_L ]
+	};
+	key <I065> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ space ],
+		repeat=Yes
+	};
+	key <I066> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Caps_Lock ]
+	};
+	key <I067> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ F1, F1, F1, F1 ],
+		repeat=Yes
+	};
+	key <I068> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ F2, F2, F2, F2 ],
+		repeat=Yes
+	};
+	key <I069> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ F3, F3, F3, F3 ],
+		repeat=Yes
+	};
+	key <I070> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ F4, F4, F4, F4 ],
+		repeat=Yes
+	};
+	key <I071> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ F5, F5, F5, F5 ],
+		repeat=Yes
+	};
+	key <I072> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ F6, F6, F6, F6 ],
+		repeat=Yes
+	};
+	key <I073> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ F7, F7, F7, F7 ],
+		repeat=Yes
+	};
+	key <I074> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ F8, F8, F8, F8 ],
+		repeat=Yes
+	};
+	key <I075> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ F9, F9, F9, F9 ],
+		repeat=Yes
+	};
+	key <I076> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ F10, F10, F10, F10 ],
+		repeat=Yes
+	};
+	key <I077> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Num_Lock ]
+	};
+	key <I078> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Scroll_Lock ],
+		repeat=Yes
+	};
+	key <I079> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ Home, 0x01000037 ],
+		repeat=Yes
+	};
+	key <I080> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ Up, 0x01000038 ],
+		repeat=Yes
+	};
+	key <I081> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ Prior, 0x01000039 ],
+		repeat=Yes
+	};
+	key <I082> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ 0x0100002d, 0x0100002d, 0x0100002d, 0x0100002d ],
+		repeat=Yes
+	};
+	key <I083> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ Left, 0x01000034 ],
+		repeat=Yes
+	};
+	key <I084> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ NoSymbol, 0x01000035 ],
+		repeat=Yes
+	};
+	key <I085> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ Right, 0x01000036 ],
+		repeat=Yes
+	};
+	key <I086> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ 0x0100002b, 0x0100002b, 0x0100002b, 0x0100002b ],
+		repeat=Yes
+	};
+	key <I087> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ End, 0x01000031 ],
+		repeat=Yes
+	};
+	key <I088> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ Down, 0x01000032 ],
+		repeat=Yes
+	};
+	key <I089> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ Next, 0x01000033 ],
+		repeat=Yes
+	};
+	key <I090> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ Insert, 0x01000030 ],
+		repeat=Yes
+	};
+	key <I091> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ Delete, 0x0100002e ],
+		repeat=Yes
+	};
+	key <I092> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ ISO_Level3_Shift ]
+	};
+	key <I094> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ 0x0100003c, 0x0100003e, 0x0100007c, 0x010000a6 ],
+		repeat=Yes
+	};
+	key <I095> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ F11, F11, F11, F11 ],
+		repeat=Yes
+	};
+	key <I096> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ F12, F12, F12, F12 ],
+		repeat=Yes
+	};
+	key <I098> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Katakana ],
+		repeat=Yes
+	};
+	key <I099> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Hiragana ],
+		repeat=Yes
+	};
+	key <I104> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Return ],
+		repeat=Yes
+	};
+	key <I105> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Control_R ]
+	};
+	key <I106> {
+		type[group1]= "FOUR_LEVEL",
+		symbols[group1]= [ 0x0100002f, 0x0100002f, 0x0100002f, 0x0100002f ],
+		repeat=Yes
+	};
+	key <I107> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ Print, Sys_Req ],
+		repeat=Yes
+	};
+	key <I108> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ Alt_R, Meta_R ]
+	};
+	key <I109> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ 0x0100000a ],
+		repeat=Yes
+	};
+	key <I110> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Home ],
+		repeat=Yes
+	};
+	key <I111> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Up ],
+		repeat=Yes
+	};
+	key <I112> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Prior ],
+		repeat=Yes
+	};
+	key <I113> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Left ],
+		repeat=Yes
+	};
+	key <I114> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Right ],
+		repeat=Yes
+	};
+	key <I115> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ End ],
+		repeat=Yes
+	};
+	key <I116> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Down ],
+		repeat=Yes
+	};
+	key <I117> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Next ],
+		repeat=Yes
+	};
+	key <I118> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Insert ],
+		repeat=Yes
+	};
+	key <I119> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Delete ],
+		repeat=Yes
+	};
+	key <I121> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86AudioMute ],
+		repeat=Yes
+	};
+	key <I122> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86AudioLowerVolume ],
+		repeat=Yes
+	};
+	key <I123> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86AudioRaiseVolume ],
+		repeat=Yes
+	};
+	key <I124> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86PowerOff ],
+		repeat=Yes
+	};
+	key <I125> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ 0x0100003d ],
+		repeat=Yes
+	};
+	key <I126> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ 0x010000b1 ],
+		repeat=Yes
+	};
+	key <I127> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Pause ],
+		repeat=Yes
+	};
+	key <I129> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ 0x0100002e, 0x0100002e ],
+		repeat=Yes
+	};
+	key <I131> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Hangul_Hanja ],
+		repeat=Yes
+	};
+	key <I133> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Super_L ]
+	};
+	key <I134> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Super_R ]
+	};
+	key <I135> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Menu ],
+		repeat=Yes
+	};
+	key <I148> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86Calculator ],
+		repeat=Yes
+	};
+	key <I150> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86Sleep ],
+		repeat=Yes
+	};
+	key <I151> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86WakeUp ],
+		repeat=Yes
+	};
+	key <I163> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86Mail ],
+		repeat=Yes
+	};
+	key <I166> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86Back ],
+		repeat=Yes
+	};
+	key <I167> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86Forward ],
+		repeat=Yes
+	};
+	key <I171> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86AudioNext ],
+		repeat=Yes
+	};
+	key <I172> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ XF86AudioPlay, XF86AudioPause ],
+		repeat=Yes
+	};
+	key <I173> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86AudioPrev ],
+		repeat=Yes
+	};
+	key <I174> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86AudioStop ],
+		repeat=Yes
+	};
+	key <I180> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86HomePage ],
+		repeat=Yes
+	};
+	key <I187> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ 0x01000028 ],
+		repeat=Yes
+	};
+	key <I188> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ 0x01000029 ],
+		repeat=Yes
+	};
+	key <I203> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ ISO_Level3_Shift ]
+	};
+	key <I204> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ NoSymbol, Alt_L ]
+	};
+	key <I205> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ NoSymbol, Meta_L ]
+	};
+	key <I206> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ NoSymbol, Super_L ]
+	};
+	key <I207> {
+		type[group1]= "TWO_LEVEL",
+		symbols[group1]= [ NoSymbol, Hyper_L ]
+	};
+	key <I208> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86AudioPlay ],
+		repeat=Yes
+	};
+	key <I209> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86AudioPause ],
+		repeat=Yes
+	};
+	key <I213> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86Suspend ],
+		repeat=Yes
+	};
+	key <I215> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86AudioPlay ],
+		repeat=Yes
+	};
+	key <I218> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ Print ],
+		repeat=Yes
+	};
+	key <I223> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86Mail ],
+		repeat=Yes
+	};
+	key <I232> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86MonBrightnessDown ],
+		repeat=Yes
+	};
+	key <I233> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86MonBrightnessUp ],
+		repeat=Yes
+	};
+	key <I237> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86KbdBrightnessDown ],
+		repeat=Yes
+	};
+	key <I238> {
+		type[group1]= "ONE_LEVEL",
+		symbols[group1]= [ XF86KbdBrightnessUp ],
+		repeat=Yes
+	};
+	modifier_map Shift { <I050>, <I062> };
+	modifier_map Lock { <I066> };
+	modifier_map Control { <I037>, <I105> };
+	modifier_map Mod1 { <I064> };
+	modifier_map Mod2 { <I077> };
+	modifier_map Mod4 { <I133> };
+	modifier_map Mod5 { <I092> };
+};
+
+};
+"#
+}
