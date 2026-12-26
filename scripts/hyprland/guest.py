@@ -684,8 +684,9 @@ def releases_held_input_on_eof_and_sigterm(windows):
         except AssertionError:
             running = agent.error()
             agent.stop()
-            raise AssertionError((end, before, buttons(log()), keys(log(), 1), running, agent.process.stderr.read(),
-                                  cursor(), active(), find(window["address"]), layers(), log()[-800:]))
+            raise AssertionError((end, before, buttons(log()), keys(log(), 1), keys(log(), 0), running,
+                                  agent.process.stderr.read(), cursor(), active(), find(window["address"]), layers(),
+                                  [line for line in log().splitlines() if "keyboard" in line], log()[-2500:]))
         if end == "eof":
             agent.process.stdin.close()
         else:

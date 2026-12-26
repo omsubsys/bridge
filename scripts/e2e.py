@@ -1151,7 +1151,8 @@ def a_locked_pointer_still_clicks_and_scrolls_its_window(fixture):
     scroll(stream)
     click(stream)
     settled(fixture, stream)
-    assert axes(fixture) == [-15.0] and len(fixture.wayland.buttons()) == 2
+    assert axes(fixture) == [-15.0] and len(fixture.wayland.buttons()) == 2, (
+        axes(fixture), fixture.wayland.buttons(), fixture.hypr.dispatches())
 
 
 @test
@@ -1235,10 +1236,19 @@ def a_backlog_is_worked_through_without_waiting(fixture):
     stream = fixture.stream(allow_input=True)
     release = packet(INPUT, stream.generation, 1, struct.pack("<BBB", 1, 4, 0))
     stream.write(release * 100000)
-    started = time.monotonic()
+
+    def scheduled():
+        """Seconds the agent has run or waited for a CPU."""
+        with open(f"/proc/{stream.process.pid}/schedstat") as stat:
+            running, waiting = stat.read().split()[:2]
+        return (int(running) + int(waiting)) / 1e9
+
+    started = time.monotonic(), scheduled()
     stream.resize(77, 77)
     until(lambda: any("exact 77 77," in d for d in fixture.hypr.dispatches()), "the agent to catch up", 30)
-    assert time.monotonic() - started < BACKLOG_LIMIT, time.monotonic() - started
+    # Most of what is left is time it slept with packets still to read.
+    asleep = (time.monotonic() - started[0]) - (scheduled() - started[1])
+    assert asleep < BACKLOG_LIMIT, asleep
 
 
 @test
@@ -1345,7 +1355,8 @@ def the_position_is_forgotten_with_the_held_input(fixture):
     settled(fixture, stream)
     assert not axes(fixture)
     stream.button(1, True)
-    assert stream.wait() == (1, "wayland-bridge-agent: pointer position unknown before button press\n")
+    assert stream.wait() == (1, "wayland-bridge-agent: dropped a scroll: the pointer has no position yet\n"
+                                "wayland-bridge-agent: pointer position unknown before button press\n")
 
 
 @test
@@ -1382,7 +1393,7 @@ def a_closed_window_releases_held_input(fixture):
 # stopped reading would otherwise never return.
 LIMIT = 180
 # Waiting a tick between turns, the backlog test takes several times this.
-BACKLOG_LIMIT = 0.15
+BACKLOG_LIMIT = 0.12  # seconds asleep; a 5 ms tick every turn comes to over 0.25
 RUNNING = {}  # test name -> fixture
 
 
