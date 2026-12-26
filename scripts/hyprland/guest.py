@@ -314,12 +314,13 @@ def received(log):
 def never_scrolls_or_clicks_what_covers_the_window(windows):
     under, under_log = windows.viewer("/tmp/under.log")
     over, over_log = windows.viewer("/tmp/over.log")
-    under = steady(under["address"])
+    over = float_at(over, 71, 71, 300, 250)
+    under = steady(under["address"])  # tiled, it now has the screen to itself
     left, top = under["at"]
-    over = float_at(over, left + 50, top + 50, 300, 250)
     focus(under)
     agent = Agent(under).ready()
     covered, clear = (150, 150), (600, 400)
+    assert left < 71 and left + covered[0] < 371 and top + covered[1] < 321, under["at"]
     # With the streamed window focused, and then with the covering one focused.
     for focused in (under, over):
         focus(under)
