@@ -118,8 +118,22 @@ there: another window, its group bar or its resize border, a panel, a workspace
 that is not shown, or the screen's edge for a window partly off it. With
 `input:follow_mouse = 0` a scroll also needs the window focused. When a pointer
 lock holds the cursor, input goes where the cursor is, if that is on the window
-and nothing covers it. Wheel steps that queue up are checked once and sent
-together. A dropped input is reported on standard error, at most once a second.
+and nothing covers it, and a scroll also needs the window focused. A press is
+dropped if something else moved the pointer while it was being placed. Wheel
+steps that queue up are checked once and sent together. A dropped input is
+reported on standard error, at most once a second.
+
+If the agent is killed or crashes with a key held, Hyprland keeps the key down
+and swallows the next press of it, once. To have Hyprland release such keys, set
+this, which applies to every virtual keyboard:
+
+```lua
+hl.config({input = {virtualkeyboard = {release_pressed_on_close = true}}})
+```
+
+The agent does not send a release ahead of each press to clear a stuck key:
+applications would not see it, but Hyprland runs release bindings for it, so a
+binding such as push-to-talk would fire twice.
 
 Hyprland has no query for what is under the pointer, so the agent works it out
 from the window, monitor and layer lists. Those do not say which layer surfaces

@@ -218,8 +218,14 @@ class Agent:
         return self
 
     def stop(self):
+        """End of input, so the agent releases what it holds. Killed, it would
+        leave a key down in Hyprland, which then swallows its next press."""
         if self.process.poll() is None:
-            self.process.kill()
+            try:
+                self.process.stdin.close()
+                self.process.wait(5)
+            except (BrokenPipeError, subprocess.TimeoutExpired):
+                self.process.kill()
         self.process.wait()
 
 
@@ -662,6 +668,7 @@ def keeps_up_with_a_trackpad(windows):
     key = (time.monotonic() - sent) * 1000
     until(lambda: received(log)[1] >= before + steps or agent.process.poll() is not None, "every scroll", 10)
     last = (time.monotonic() - sent) * 1000
+    until(lambda: keys(log(), 0) or agent.process.poll() is not None, "the key's release")
     alive(agent)
     print(f"  {steps} scrolls in {sent - started:.2f} s: {arrived} had arrived by the end, the last {last:.0f} ms after; "
           f"a key press then took {key:.0f} ms; {frames / (sent - started):.0f} frames a second")
@@ -695,6 +702,42 @@ def releases_held_input_on_eof_and_sigterm(windows):
         until(lambda: len(keys(log(), 0)) > before[0], f"key release after {end}", 3)
         until(lambda: buttons(log()).count(("272", "0")) > before[1], f"button release after {end}", 3)
         until(lambda: "wl_pointer] frame" in log()[log().rindex("button: 272") :], f"pointer frame after {end}", 3)
+
+
+@check
+def a_killed_agent_leaves_its_keys_down(windows):
+    """What the README says of a killed agent, and the setting it gives."""
+    window, log = windows.viewer()
+
+    def hold_and_kill():
+        focus(window)
+        agent = Agent(window).ready()
+        before = len(keys(log(), 1))
+        agent.key(0x62, True)
+        until(lambda: len(keys(log(), 1)) > before or agent.process.poll() is not None, "the held key")
+        agent.process.kill()
+        agent.process.wait()
+
+    def tap():
+        before = len(keys(log(), 1)), len(keys(log(), 0))
+        agent = Agent(window).ready()
+        agent.tap(0x62)
+        until(lambda: len(keys(log(), 0)) > before[1] or agent.process.poll() is not None, "the release")
+        alive(agent)
+        agent.stop()
+        return len(keys(log(), 1)) - before[0]
+
+    hold_and_kill()
+    assert tap() == 0, "Hyprland passed on a press of a key left down"
+    assert tap() == 1, "the key stayed down"
+    hyprctl("eval", "hl.config({input = {virtualkeyboard = {release_pressed_on_close = true}}})")
+    try:
+        released = len(keys(log(), 0))
+        hold_and_kill()
+        until(lambda: len(keys(log(), 0)) > released, "the release on close")
+        assert tap() == 1, "the press after a killed agent was lost"
+    finally:
+        hyprctl("eval", "hl.config({input = {virtualkeyboard = {release_pressed_on_close = false}}})")
 
 
 @check
