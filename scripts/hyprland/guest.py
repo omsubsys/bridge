@@ -51,6 +51,48 @@ def find(address):
     return next(c for c in clients() if c["address"] == address)
 
 
+def dispatch(command):
+    reply = hyprctl("dispatch", command)
+    assert reply == "ok", (command, reply)
+
+
+def contents(path):
+    return open(path).read() if os.path.exists(path) else ""
+
+
+def cursor():
+    return [int(v) for v in hyprctl("cursorpos").split(",")]
+
+
+def steady(address):
+    """The window once two looks at it agree on its geometry."""
+    last = [None]
+
+    def look():
+        previous, last[0] = last[0], find(address)
+        time.sleep(0.1)  # between looks
+        return previous and (previous["at"], previous["size"]) == (last[0]["at"], last[0]["size"]) and last[0]
+
+    return until(look, "steady geometry")
+
+
+def set_monitor(scale):
+    reply = hyprctl("eval", f"hl.monitor({{output = '', mode = '1280x720@60', position = '0x0', scale = {scale}}})")
+    until(lambda: abs(json.loads(hyprctl("-j", "monitors"))[0]["scale"] - scale) < 0.01, f"scale {scale} ({reply})")
+
+
+def positions(log):
+    return [[float(v) for v in p] for p in re.findall(r"motion: time: \d+; x, y: ([\d.]+), ([\d.]+)", log)]
+
+
+def buttons(log):
+    return re.findall(r"button: (\d+) \(\w+\), state: (\d)", log)
+
+
+def keys(log, state):
+    return re.findall(rf"key: (\d+); state: {state} \(\w+\)\s+sym: (\S+)\s+\((\d+)\)", log)
+
+
 class Windows:
     """Real client windows, closed afterwards."""
 
@@ -66,20 +108,25 @@ class Windows:
             process.wait()
         until(lambda: not clients(), "windows to close")
 
-    def open(self, command, **env):
+    def open(self, command, ready, **env):
         before = {c["address"] for c in clients()}
         process = subprocess.Popen(command, env={**os.environ, **env}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.processes.append(process)
         window = until(lambda: [c for c in clients() if c["address"] not in before and c["mapped"]], "a window", 15)[0]
-        time.sleep(1)
-        return find(window["address"]), process
+        until(ready, "the client to be ready", 15)
+        return steady(window["address"]), process
 
-    def terminal(self, script="stty -echo; cat > /tmp/typed"):
-        return self.open(["foot", "-o", "colors-dark.background=336699", "sh", "-c", script])
+    def terminal(self, script="cat > /tmp/typed"):
+        if os.path.exists("/tmp/ready"):
+            os.remove("/tmp/ready")
+        return self.open(["foot", "-o", "colors-dark.background=336699", "sh", "-c", "stty -echo; touch /tmp/ready; " + script],
+                         lambda: os.path.exists("/tmp/ready"))
 
     def viewer(self, path="/tmp/wev.log"):
-        window, process = self.open(["sh", "-c", f"exec stdbuf -oL wev > {path}"])
-        return window, lambda: open(path).read()
+        if os.path.exists(path):
+            os.remove(path)
+        window, _ = self.open(["sh", "-c", f"exec stdbuf -oL wev > {path}"], lambda: "configure" in contents(path))
+        return window, lambda: contents(path)
 
 
 class Agent:
@@ -91,6 +138,7 @@ class Agent:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         self.titles, self.frame, self.kinds, self.generation = [], None, [], None
+        self.window, self.marks = window, 0
         self._thread = threading.Thread(target=self._read, daemon=True)
         self._thread.start()
         until(lambda: self.generation or self.process.poll() is not None, "hello")
@@ -136,10 +184,30 @@ class Agent:
     def tap(self, *keysyms):
         for keysym in keysyms:
             self.key(keysym, True)
-            time.sleep(0.05)
         for keysym in reversed(keysyms):
             self.key(keysym, False)
-            time.sleep(0.05)
+
+    def scroll(self):
+        for button in (4, 5):
+            self.button(button, True)
+            self.button(button, False)
+
+    def click(self):
+        self.button(1, True)
+        self.button(1, False)
+
+    def settle(self, x, y):
+        """Wait until everything sent has been acted on, by watching the pointer
+        move. The window must be focused. Two moves, because what one batch of
+        packets puts on the Wayland socket leaves after its pointer moves."""
+        for _ in range(2):
+            self.marks = (self.marks + 1) % 5
+            at = [x + self.marks, y]
+            self.motion(*at)
+            window = find(self.window["address"])
+            until(lambda: cursor() == [window["at"][0] + at[0], window["at"][1] + at[1]] or self.process.poll() is not None,
+                  f"the pointer to reach {at}")
+            assert self.process.poll() is None, self.error()
 
     def ready(self):
         until(lambda: self.frame or self.process.poll() is not None, "a frame")
@@ -153,7 +221,6 @@ class Agent:
 
 
 def alive(agent):
-    time.sleep(0.3)
     assert agent.process.poll() is None, agent.error()
 
 
@@ -187,11 +254,9 @@ def types_the_requested_characters(windows):
     agent.tap(0x20)
     agent.tap(0x2D)
     agent.tap(0xFF0D)
-    time.sleep(0.5)
+    until(lambda: contents("/tmp/typed") == "aA1 -\n" or agent.process.poll() is not None, "the typed line")
     alive(agent)
-    typed = open("/tmp/typed", "rb").read()
     agent.stop()
-    assert typed == b"aA1 -\n", typed
 
 
 @check
@@ -201,11 +266,11 @@ def delivers_standard_keysyms_and_keycodes(windows):
     agent = Agent(window).ready()
     agent.tap(0x61)
     agent.tap(0xFFE3, 0x63)
-    time.sleep(0.5)
+    until(lambda: len(keys(log(), 0)) >= 3, "the releases")
     alive(agent)
     agent.stop()
-    keys = re.findall(r"key: (\d+); state: 1 \(pressed\)\s+sym: (\S+)\s+\((\d+)\)", log())
-    assert [(k[0], k[2]) for k in keys] == [("38", "97"), ("37", "65507"), ("54", "99")], keys
+    pressed = keys(log(), 1)
+    assert [(k[0], k[2]) for k in pressed] == [("38", "97"), ("37", "65507"), ("54", "99")], pressed
 
 
 @check
@@ -213,61 +278,162 @@ def clicks_and_scrolls_where_asked(windows):
     window, log = windows.viewer()
     other, _ = windows.terminal()
     focus(other)
-    window = find(window["address"])
+    window = steady(window["address"])
     agent = Agent(window).ready()
     agent.motion(40, 70)
-    agent.button(1, True)
-    agent.button(1, False)
-    time.sleep(0.3)
-    assert active() == window["address"], (agent.error(), "the click did not focus the window")
+    agent.click()
+    until(lambda: active() == window["address"] or agent.process.poll() is not None, "the click to focus the window")
     agent.motion(123, 45)
     for button in (3, 4):
         agent.button(button, True)
         agent.button(button, False)
-    time.sleep(0.5)
+    until(lambda: "value: -15" in log() and len(buttons(log())) >= 4, "the clicks and the scroll")
     alive(agent)
     agent.stop()
     text = log()
-    positions = re.findall(r"motion: time: \d+; x, y: ([\d.]+), ([\d.]+)", text)
-    assert positions and [float(v) for v in positions[-1]] == [123, 45], positions[-3:]
-    assert re.findall(r"button: (\d+) \(\w+\), state: (\d)", text) == [("272", "1"), ("272", "0"), ("273", "1"), ("273", "0")], text[-2000:]
-    assert "axis: time" in text and "value: -15" in text, text[-2000:]
+    assert positions(text)[-1] == [123, 45], positions(text)[-3:]
+    assert buttons(text) == [("272", "1"), ("272", "0"), ("273", "1"), ("273", "0")], text[-2000:]
+    assert "axis: time" in text, text[-2000:]
+
+
+def float_at(window, x, y, width, height):
+    address = window["address"]
+    dispatch(f"hl.dsp.window.float({{window = 'address:{address}', action = 'set'}})")
+    dispatch(f"hl.dsp.window.resize({{x = {width}, y = {height}, relative = false, window = 'address:{address}'}})")
+    dispatch(f"hl.dsp.window.move({{x = {x}, y = {y}, relative = false, window = 'address:{address}'}})")
+    until(lambda: find(address)["at"] == [x, y] and find(address)["size"] == [width, height], "the floating window")
+    return steady(address)
+
+
+def received(log):
+    """Clicks and scrolls a viewer has seen."""
+    return len(buttons(log())), log().count("axis: time")
 
 
 @check
-def releases_held_keys_on_eof_and_sigterm(windows):
+def never_scrolls_or_clicks_what_covers_the_window(windows):
+    under, under_log = windows.viewer("/tmp/under.log")
+    over, over_log = windows.viewer("/tmp/over.log")
+    under = steady(under["address"])
+    left, top = under["at"]
+    over = float_at(over, left + 50, top + 50, 300, 250)
+    focus(under)
+    agent = Agent(under).ready()
+    covered, clear = (150, 150), (600, 400)
+    # With the streamed window focused, and then with the covering one focused.
+    for focused in (under, over):
+        focus(under)
+        agent.settle(*clear)
+        focus(focused)
+        before = received(under_log), received(over_log)
+        agent.motion(*covered)
+        agent.scroll()
+        if focused == over:
+            # Give the agent the scroll alone first: a click focuses.
+            time.sleep(0.5)  # nothing observable happens on success
+            assert active() == over["address"], "a scroll moved the focus"
+        agent.click()
+        focus(under)
+        agent.settle(*clear)
+        assert (received(under_log), received(over_log)) == before, (focused["address"], over_log()[-1500:])
+    # Where nothing covers it, a scroll arrives without moving the focus.
+    focus(over)
+    scrolled = received(under_log)[1]
+    agent.motion(*clear)
+    agent.scroll()
+    until(lambda: received(under_log)[1] >= scrolled + 2, "the scroll to arrive")
+    assert active() == over["address"], "a scroll moved the focus"
+    agent.click()
+    until(lambda: received(under_log)[0] == 2, "the click to arrive")
+    assert received(over_log) == (0, 0), over_log()[-1500:]
+
+    # Without follow_mouse the compositor leaves the pointer on the other window.
+    hyprctl("eval", "hl.config({input = {follow_mouse = 0}})")
+    try:
+        focus(over)  # focusing puts the pointer in the middle of it
+        before = received(under_log), received(over_log)
+        agent.motion(*clear)
+        agent.scroll()
+        time.sleep(0.5)  # nothing observable happens on success
+        focus(under)
+        agent.settle(*clear)
+        assert (received(under_log), received(over_log)) == before, over_log()[-1500:]
+    finally:
+        hyprctl("eval", "hl.config({input = {follow_mouse = 1}})")
+
+    # A floating window raised above the other is reached where they overlap.
+    under = float_at(under, left + 200, top + 50, 500, 400)
+    agent.window = under
+    until(lambda: agent.frame[:2] == tuple(under["size"]), "a frame of the new size")
+    focus(under)
+    agent.motion(450, 350)
+    agent.click()  # raises it
+    agent.settle(450, 350)
+    before = received(under_log), received(over_log)
+    agent.motion(20, 100)  # inside both
+    agent.scroll()
+    until(lambda: received(under_log)[1] >= before[0][1] + 2, "the scroll on the raised window")
+    assert received(over_log) == before[1], over_log()[-1500:]
+    alive(agent)
+    agent.stop()
+
+
+@check
+def never_scrolls_what_replaced_a_hidden_window(windows):
+    hidden, _ = windows.terminal()
+    agent = Agent(hidden).ready()
+    agent.motion(100, 100)
+    dispatch(f"hl.dsp.window.move({{window = 'address:{hidden['address']}', workspace = 3, follow = false}})")
+    shown, log = windows.viewer()
+    focus(shown)
+    agent.scroll()
+    time.sleep(0.5)  # nothing observable happens on success
+    alive(agent)
+    assert received(log) == (0, 0) and active() == shown["address"], log()[-1500:]
+    agent.stop()
+
+
+@check
+def releases_held_input_on_eof_and_sigterm(windows):
     window, log = windows.viewer()
     for end in ("eof", "sigterm"):
         focus(window)
         agent = Agent(window).ready()
+        before = len(keys(log(), 0)), buttons(log()).count(("272", "0"))
+        agent.motion(100, 100)
+        agent.button(1, True)
         agent.key(0x62, True)
-        time.sleep(0.3)
-        before = log().count("state: 0 (released)")
+        until(lambda: buttons(log()).count(("272", "1")) > before[1] and len(keys(log(), 1)) > before[0], "held input")
         if end == "eof":
             agent.process.stdin.close()
         else:
             agent.process.send_signal(signal.SIGTERM)
         agent.process.wait(5)
-        until(lambda: log().count("state: 0 (released)") > before, f"release after {end}", 3)
+        until(lambda: len(keys(log(), 0)) > before[0], f"key release after {end}", 3)
+        until(lambda: buttons(log()).count(("272", "0")) > before[1], f"button release after {end}", 3)
+        until(lambda: "wl_pointer] frame" in log()[log().rindex("button: 272") :], f"pointer frame after {end}", 3)
 
 
 @check
 def resizes_the_window(windows):
     window, _ = windows.terminal()
-    hyprctl("dispatch", f"hl.dsp.window.float({{window = 'address:{window['address']}', action = 'set'}})")
+    dispatch(f"hl.dsp.window.float({{window = 'address:{window['address']}', action = 'set'}})")
     agent = Agent(window).ready()
     agent.send(RESIZE, struct.pack("<II", 500, 320))
-    time.sleep(0.8)
+    until(lambda: find(window["address"])["size"] == [500, 320] and agent.frame[:2] == (500, 320)
+          or agent.process.poll() is not None, "the new size")
     alive(agent)
-    assert find(window["address"])["size"] == [500, 320], find(window["address"])["size"]
-    assert agent.frame[:2] == (500, 320), agent.frame[:2]
     agent.stop()
 
 
 @check
 def follows_the_title_and_reports_closing(windows):
-    window, process = windows.terminal("sleep 4; printf '\\033]2;renamed, title\\007'; sleep 60")
+    if os.path.exists("/tmp/rename"):
+        os.remove("/tmp/rename")
+    window, process = windows.terminal(
+        "until [ -e /tmp/rename ]; do sleep 0.1; done; printf '\\033]2;renamed, title\\007'; sleep 60")
     agent = Agent(window).ready()
+    open("/tmp/rename", "w").close()
     until(lambda: "renamed, title" in agent.titles, "the new title", 8)
     process.terminate()
     assert agent.process.wait(5) == 0, agent.error()
@@ -279,10 +445,10 @@ def follows_the_title_and_reports_closing(windows):
 def keeps_streaming_a_window_that_is_not_shown(windows):
     window, _ = windows.terminal()
     agent = Agent(window).ready()
-    hyprctl("dispatch", f"hl.dsp.window.move({{window = 'address:{window['address']}', workspace = 3, follow = false}})")
-    time.sleep(0.5)
-    agent.frame = None
-    agent.ready()
+    dispatch(f"hl.dsp.window.move({{window = 'address:{window['address']}', workspace = 3, follow = false}})")
+    until(lambda: find(window["address"])["workspace"]["name"] == "3", "the move")
+    sent = len(agent.kinds)
+    until(lambda: PAUSE in agent.kinds[sent:] or agent.kinds[sent:].count(FRAME) >= 3, "frames or a pause")
     alive(agent)
     print("  on a hidden workspace:", "paused" if PAUSE in agent.kinds else "still capturing")
     agent.stop()
@@ -291,26 +457,27 @@ def keeps_streaming_a_window_that_is_not_shown(windows):
 @check
 def maps_frame_pixels_on_a_scaled_monitor(windows):
     window, log = windows.viewer()
-    reply = hyprctl("eval", "hl.monitor({output = '', mode = '1280x720@60', position = '0x0', scale = 2})")
     try:
-        time.sleep(1.5)
-        window = find(window["address"])
-        focus(window)
-        agent = Agent(window).ready()
-        width, height = agent.frame[:2]
-        assert [width, height] == [2 * v for v in window["size"]], (reply, width, height, window["size"])
-        agent.motion(width - 101, height - 61)
-        agent.button(1, True)
-        agent.button(1, False)
-        time.sleep(0.5)
-        alive(agent)
-        agent.stop()
-        positions = re.findall(r"motion: time: \d+; x, y: ([\d.]+), ([\d.]+)", log())
-        want = [(width - 101) // 2, (height - 61) // 2]
-        assert positions and [int(float(v)) for v in positions[-1]] == want, (positions[-3:], want)
+        for scale in (2.0, 1.666667):
+            set_monitor(scale)
+            window = steady(window["address"])
+            focus(window)
+            agent = Agent(window).ready()
+            width, height = agent.frame[:2]
+            size = window["size"]
+            assert all(abs(f - s * scale) <= 1 for f, s in zip((width, height), size)), (scale, width, height, size)
+            x, y = width - 2, height - 2
+            agent.motion(x, y)
+            agent.click()
+            want = [x * size[0] // width, y * size[1] // height]
+            # A fractional scale can leave the window part of a pixel off.
+            slack = 0 if scale == int(scale) else 1
+            until(lambda: positions(log()) and all(abs(int(v) - w) <= slack for v, w in zip(positions(log())[-1], want))
+                  or agent.process.poll() is not None, f"the pointer at {want} at scale {scale}")
+            alive(agent)
+            agent.stop()
     finally:
-        hyprctl("eval", "hl.monitor({output = '', mode = '1280x720@60', position = '0x0', scale = 1})")
-        time.sleep(1)
+        set_monitor(1)
 
 
 def main():
