@@ -521,7 +521,9 @@ def slow_consumers_get_the_newest_frame(fixture):
     assert len(fixture.wayland.requests(name="capture_toplevel")) > captures, "capture stalled"
     stream.start_reading()
     titles = []
+    deadline = time.monotonic() + 5
     while "newest" not in titles:
+        assert time.monotonic() < deadline, "the new title never arrived"
         titles.append(stream.expect(WINDOW)[3][8:].decode())
         assert stream.next()[0] == FRAME
     # One update was being written and one was queued behind it.
