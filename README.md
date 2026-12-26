@@ -114,16 +114,23 @@ axis events). Coordinates outside the frame are rejected.
 
 A scroll moves the pointer to its last position in the window without focusing
 it. A scroll or button press is dropped if something else would receive it
-there: another window or its group bar, a panel or popup, a workspace that is
-not shown, or the screen's edge for a window partly off it. A panel that
-Hyprland hides under a fullscreen window takes nothing. With
-`input:follow_mouse = 0` a scroll also needs the window focused. Wheel steps that
-queue up are checked once and sent together. Hyprland has no query for what is
-under the pointer, so the agent works it out from the window, monitor and layer
-lists. Those do not say which surfaces let the pointer through, so a
-click-through overlay smaller than its monitor still counts as cover, and a
-layer surface that fills its monitor, such as a launcher's backdrop, is not
-seen; nor is another window's menu that reaches over this one.
+there: another window, its group bar or its resize border, a panel, a workspace
+that is not shown, or the screen's edge for a window partly off it. With
+`input:follow_mouse = 0` a scroll also needs the window focused. When a pointer
+lock holds the cursor, input goes where the cursor is, if that is on the window
+and nothing covers it. Wheel steps that queue up are checked once and sent
+together. A dropped input is reported on standard error, at most once a second.
+
+Hyprland has no query for what is under the pointer, so the agent works it out
+from the window, monitor and layer lists. Those do not say which layer surfaces
+let the pointer through, and shells such as Omarchy's keep large invisible ones
+mapped. So a layer surface counts as cover only inside the strips its monitor
+reserves for panels. **A click on a notification, dock icon, launcher or other
+popup outside those strips reaches it, not the window underneath**, as does one
+on a panel that reserves no space. Under a fullscreen window a panel that
+Hyprland hides takes nothing, but another surface that reaches into a reserved
+strip still counts there. Another window's menu that reaches over this one is
+not seen.
 
 Keyboard input accepts level-zero keysyms with explicit modifier key presses,
 matching `x11-bridge`. Keys are translated through the embedded US `pc105`
@@ -159,8 +166,9 @@ stops reading.
 `sh scripts/test-hyprland.sh` (x86-64, needs `sudo modprobe vkms`) runs
 `scripts/hyprland/guest.py` against Hyprland 0.57.2 in a container with software
 rendering and real client windows: captured pixels, typed text, keysyms,
-clicks, scrolling, windows covered by another window, a launcher or a
-hidden workspace, release on EOF and `SIGTERM`,
+clicks, scrolling, windows covered by another window or a panel, on a hidden
+workspace or holding a pointer lock, Omarchy-shaped shell layers, release on EOF
+and `SIGTERM`,
 resize, title and close, and whole and fractional monitor scales.
 
 Not yet covered: a physical Omarchy desktop, with GPU capture formats, its

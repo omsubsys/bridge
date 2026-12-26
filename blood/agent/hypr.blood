@@ -30,6 +30,8 @@ pub struct Client {
     pub grouped: i64
     /// The height of its group bar, or 0.
     pub bar: i64
+    /// How far outside it a press resizes it, or 0.
+    pub grab: i64
 }
 
 /// The group bar's height with Hyprland's default settings.
@@ -136,7 +138,7 @@ priv fn client(v: std.json.Value) -> Client fails { sys.Failed } {
     let .Object { keys, values } = v else { fail malformed_list() }
     let c = Client {
         address: "", mapped: false, hidden: false, x: 0, y: 0, width: 0, height: 0, title: "", monitor: -1
-        floating: false, pinned: false, accepts_input: true, fullscreen: 0, over_fullscreen: false, workspace: "", grouped: 0, bar: 0
+        floating: false, pinned: false, accepts_input: true, fullscreen: 0, over_fullscreen: false, workspace: "", grouped: 0, bar: 0, grab: 0
     }
     // Each known field may appear once; other fields are ignored.
     let seen: u32 = 0
@@ -331,7 +333,7 @@ pub fn Hyprland.window(h: Hyprland, id: u32) -> Option<Client> needs { sys.Shim,
 }
 
 /// What is asked for together, so that one reply describes one moment.
-const SCENE: str = "[[BATCH]]j/activewindow;j/clients;j/monitors;j/layers;j/cursorpos;j/getoption input:follow_mouse;j/getoption group:groupbar:height;j/getoption group:groupbar:indicator_height;j/getoption group:groupbar:indicator_gap;j/getoption group:groupbar:gaps_out;j/getoption group:groupbar:stacked"
+const SCENE: str = "[[BATCH]]j/activewindow;j/clients;j/monitors;j/layers;j/cursorpos;j/getoption input:follow_mouse;j/getoption group:groupbar:height;j/getoption group:groupbar:indicator_height;j/getoption group:groupbar:indicator_gap;j/getoption group:groupbar:gaps_out;j/getoption group:groupbar:stacked;j/getoption general:resize_on_border;j/getoption general:border_size;j/getoption general:extend_border_grab_area"
 
 /// Everything that decides where the pointer's input goes.
 pub struct Scene {
@@ -413,7 +415,7 @@ priv fn parse_pointer(reply: [u8]) -> Option<(i64, i64)> {
 
 pub fn parse_scene(reply: [u8]) -> Scene fails { sys.Failed } {
     let parts = split_batch(reply)
-    if parts.len() != 11 {
+    if parts.len() != 14 {
         fail sys.Failed { reason: "malformed Hyprland batch reply" }
     }
     let (active_at, active_end) = parts[0]
@@ -422,15 +424,20 @@ pub fn parse_scene(reply: [u8]) -> Scene fails { sys.Failed } {
     let (layers_at, layers_end) = parts[3]
     let (pointer_at, pointer_end) = parts[4]
     let settings = Vec.new<i64>()
-    // The defaults of follow_mouse and of the group bar's settings.
-    let defaults = [1i64, 14, 3, 0, 2, 0]
-    for i in 0..6u64 {
+    // The defaults of follow_mouse and of the group bar's settings. A border
+    // setting that cannot be read is taken to be the widest usual one.
+    let defaults = [1i64, 14, 3, 0, 2, 0, 1, 2, 15]
+    for i in 0..9u64 {
         let (start, end) = parts[5 + i]
         settings.push(option_value(reply[start..end], defaults[i]))
     }
     let clients = parse_clients(reply[clients_at..clients_end])?
     let bar = settings[2] + settings[3] + 2 * settings[4] + settings[1]
+    // With resize_on_border, a press this far outside a window resizes it.
+    let reach = settings[7] + settings[8]
+    let grab: i64 = if settings[6] != 0i64 && reach > 0i64 && reach < 1000i64 { reach } else { 0 }
     for i in 0..clients.len() {
+        clients[i].grab = grab
         if clients[i].grouped > 0i64 && bar >= 0i64 && bar < 1000i64 {
             let rows: i64 = if settings[5] != 0i64 { std.num.min(clients[i].grouped, 100) } else { 1 }
             clients[i].bar = bar * rows

@@ -216,6 +216,31 @@ test "a rotated monitor is as wide as it was tall" {
     assert upright[0].width == 1280 && upright[0].height == 720
 }
 
+test "a layer counts only in the strips its own monitor reserves" {
+    // A rotated, scaled monitor at an offset with a bar on the left, beside one
+    // with a bar along the bottom. Both list a surface covering nearly all.
+    let two = monitors(r#"[
+        {"id":0,"name":"A","x":1000,"y":0,"width":1620,"height":1200,"scale":1.5,"transform":1,"reserved":[30,0,0,0]},
+        {"id":1,"name":"B","x":0,"y":0,"width":1000,"height":600,"scale":1.0,"reserved":[0,0,0,40]}
+    ]"#)
+    assert two[0].width == 800 && two[0].height == 1080
+    let found = layers(r#"{
+        "A":{"levels":{"2":[{"x":1000,"y":0,"w":799,"h":1079,"alpha":1}]}},
+        "B":{"levels":{"3":[{"x":0,"y":0,"w":999,"h":599,"alpha":1}]}}
+    }"#, two)
+    assert found.len() == 2
+    assert found[0].x == 1000 && found[0].y == 0 && found[0].width == 30 && found[0].height == 1079
+    assert found[1].x == 0 && found[1].y == 560 && found[1].width == 999 && found[1].height == 39
+}
+
+test "a layer on a monitor reserving nothing covers nothing, and one not saying covers all" {
+    let level = r#"{"A":{"levels":{"2":[{"x":0,"y":0,"w":100,"h":100}]}}}"#
+    let none = monitors(r#"[{"id":0,"name":"A","width":1000,"height":600,"scale":1.0,"reserved":[0,0,0,0]}]"#)
+    assert layers(level, none).len() == 0
+    let silent = monitors(r#"[{"id":0,"name":"A","width":1000,"height":600,"scale":1.0}]"#)
+    assert layers(level, silent).len() == 1
+}
+
 test "a batch reply splits into its objects and lists" {
     let reply = std.bytes.of_str("{\"a\":\"}\\\"]\"}\n\n\n[\n\n\n\n[1]]\n\n\nno such option\n\n\n{}")
     let view = reply.view_of()

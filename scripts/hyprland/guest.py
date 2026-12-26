@@ -20,6 +20,7 @@ import traceback
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from mock import CAN_INPUT, CAN_RESIZE, CAPTURE, DESTROY, FRAME, HELLO, INPUT, PAUSE, RESIZE, WINDOW, packet, until
 
+HERE = os.path.dirname(os.path.abspath(__file__))
 AGENT = os.path.abspath(sys.argv[1])
 RUNTIME = os.environ["XDG_RUNTIME_DIR"]
 INSTANCE = os.environ["HYPRLAND_INSTANCE_SIGNATURE"]
@@ -397,51 +398,139 @@ def never_scrolls_what_replaced_a_hidden_window(windows):
     agent.stop()
 
 
+def every_layer():
+    """The top and overlay layer surfaces."""
+    return [a for o in json.loads(hyprctl("-j", "layers")).values() for level in ("2", "3") for a in o["levels"][level]]
+
+
+class Layer:
+    """A layer surface from layer.py."""
+
+    def __init__(self, name, *options):
+        self.path = f"/tmp/layer-{name}.log"
+        self.options = options
+
+    def __enter__(self):
+        before = {a["address"] for a in every_layer()}
+        with open(self.path, "w") as out:
+            self.process = subprocess.Popen(
+                [sys.executable, os.path.join(HERE, "layer.py"), *self.options], stdout=out, stderr=subprocess.STDOUT)
+        new = until(lambda: [a for a in every_layer() if a["address"] not in before], f"a layer: {contents(self.path)}")
+        self.address, self.area = new[0]["address"], new[0]
+        return self
+
+    def __exit__(self, *_):
+        self.process.kill()
+        self.process.wait()
+        until(lambda: self.address not in [a["address"] for a in every_layer()], "the layer to close")
+
+
+def omarchy_bar():
+    return Layer("bar", "--layer=top", "--anchor=top,left,right", "--size=0x26", "--exclusive=26")
+
+
 @check
-def never_scrolls_what_a_launcher_covers(windows):
+def reaches_windows_under_idle_shell_layers(windows):
+    """Omarchy keeps a notification surface and a dock surface mapped, large and
+    letting the pointer through almost everywhere."""
     window, log = windows.viewer()
-    other, _ = windows.terminal()
-    window = steady(window["address"])
-    agent = Agent(window).ready()
-    launcher = subprocess.Popen(
-        ["fuzzel", "--dmenu", "--layer=top", "--keyboard-focus=on-demand", "--no-exit-on-keyboard-focus-loss"],
-        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        launcher.stdin.write(b"one\ntwo\n")
-        launcher.stdin.close()
-        layers = until(lambda: [a for o in json.loads(hyprctl("-j", "layers")).values()
-                                for a in o["levels"]["2"]], "the launcher")
-        area = layers[0]
-        # A point of the window that the launcher is over.
-        (left, top), (width, height) = window["at"], window["size"]
-        first = max(left, area["x"]), max(top, area["y"])
-        last = min(left + width, area["x"] + area["w"]), min(top + height, area["y"] + area["h"])
-        assert first[0] < last[0] and first[1] < last[1], (area, window["at"], window["size"])
-        point = [(first[0] + last[0]) // 2, (first[1] + last[1]) // 2]
-        focus(other)
-        agent.motion(point[0] - left, point[1] - top)
-        before = cursor(), received(log)
-        agent.scroll()
-        time.sleep(0.5)  # nothing observable happens on success
-        assert (cursor(), received(log)) == before and before[0] != point, (before, cursor(), area)
-        launcher.kill()
-        launcher.wait()
-        until(lambda: not [a for o in json.loads(hyprctl("-j", "layers")).values() for a in o["levels"]["2"]],
-              "the launcher to close")
-        agent.scroll()
-        until(lambda: received(log)[1] >= before[1][1] + 2, "the scroll to arrive")
-        assert cursor() == point and active() == other["address"], (cursor(), point)
-        alive(agent)
+    notifications = Layer("notifications", "--layer=overlay", "--anchor=top,bottom,right", "--size=580x0",
+                          "--exclusive=-1", "--input=none")
+    dock = Layer("dock", "--layer=top", "--anchor=bottom,left,right", "--size=0x207", "--input=540,140,200,60")
+    with omarchy_bar(), notifications, dock:
+        reserved = json.loads(hyprctl("-j", "monitors"))[0]["reserved"]
+        assert reserved == [0, 26, 0, 0], reserved
+        window = float_at(window, 0, 0, 1280, 720)
+        focus(window)
+        agent = Agent(window).ready()
+        for point in ((900, 300), (300, 650), (1200, 650)):
+            delivered(agent, log, point)
+        dropped(agent, log, (300, 10), (300, 300))
         agent.stop()
+
+
+@check
+def a_click_on_a_popup_goes_to_the_popup(windows):
+    """A notification or launcher outside the reserved strips is not told apart
+    from the invisible surfaces, so a click there reaches it."""
+    window, log = windows.viewer()
+    window = steady(window["address"])
+    point = [640 - window["at"][0], 360 - window["at"][1]]
+    focus(window)
+    agent = Agent(window).ready()
+    for options in (("--size=400x300",), ("--anchor=top,bottom,left,right", "--exclusive=-1")):
+        with Layer("popup", "--layer=overlay", *options) as popup:
+            before = received(log)
+            agent.motion(*point)
+            agent.click()
+            until(lambda: "press" in contents(popup.path) or agent.process.poll() is not None, "the popup's press")
+            alive(agent)
+            assert received(log) == before, (before, received(log))
+    agent.stop()
+
+
+@check
+def never_resizes_the_window_beside(windows):
+    under, under_log = windows.viewer("/tmp/under.log")
+    over, _ = windows.viewer("/tmp/over.log")
+    float_at(over, 71, 71, 300, 250)
+    under = steady(under["address"])
+    left, top = under["at"]
+    near = (71 + 300 + 12 - left, 200 - top)  # 12 px right of the floating window
+    clear = (700 - left, 500 - top)
+    focus(under)
+    agent = Agent(under).ready()
+    hyprctl("eval", "hl.config({general = {resize_on_border = true, extend_border_grab_area = 15}})")
+    try:
+        dropped(agent, under_log, near, clear)
+        assert find(over["address"])["size"] == [300, 250], "a press resized the neighbour"
+        delivered(agent, under_log, (near[0] + 20, near[1]))
     finally:
-        launcher.kill()
+        hyprctl("eval", "hl.config({general = {resize_on_border = false}})")
+    # Without it the same point is clear of the border.
+    delivered(agent, under_log, near)
+    agent.stop()
+
+
+@check
+def clicks_and_scrolls_a_window_that_locks_the_pointer(windows):
+    path = "/tmp/lock.log"
+    if os.path.exists(path):
+        os.truncate(path, 0)
+    window, _ = windows.open(["sh", "-c", f"exec python3 {HERE}/lock.py > {path}"], lambda: "ready" in contents(path),
+                             SDL_VIDEO_DRIVER="wayland")
+    focus(window)
+    agent = Agent(window).ready()
+    left, top = window["at"]
+    agent.motion(100, 100)
+
+    def locked():
+        dispatch(f"hl.dsp.cursor.move({{x = {left + 60}, y = {top + 60}}})")
+        first = cursor()
+        dispatch(f"hl.dsp.cursor.move({{x = {left + 90}, y = {top + 90}}})")
+        return cursor() == first
+
+    until(locked, "the pointer lock")
+    held = cursor()
+    agent.motion(300, 200)
+    before = contents(path).split()
+    agent.click()
+    agent.scroll()
+    until(lambda: (contents(path).split().count("press") > before.count("press")
+                   and contents(path).split().count("scroll") >= before.count("scroll") + 2)
+          or agent.process.poll() is not None, f"input to the locked window: {contents(path)}")
+    alive(agent)
+    assert cursor() == held != [left + 300, top + 200], (held, cursor())
+    agent.stop()
 
 
 # What the agent asks Hyprland before input, as one request.
 SCENE = (
     "[[BATCH]]j/activewindow;j/clients;j/monitors;j/layers;j/cursorpos;j/getoption input:follow_mouse;"
     "j/getoption group:groupbar:height;j/getoption group:groupbar:indicator_height;"
-    "j/getoption group:groupbar:indicator_gap;j/getoption group:groupbar:gaps_out;j/getoption group:groupbar:stacked"
+    "j/getoption group:groupbar:indicator_gap;j/getoption group:groupbar:gaps_out;j/getoption group:groupbar:stacked;"
+    "j/getoption general:resize_on_border;j/getoption general:border_size;"
+    "j/getoption general:extend_border_grab_area"
 )
 
 
@@ -461,24 +550,6 @@ def reply_time(request):
 def layers():
     """The top layer surfaces."""
     return [a for o in json.loads(hyprctl("-j", "layers")).values() for a in o["levels"]["2"]]
-
-
-class Bar:
-    """A top layer surface along the top of the screen."""
-
-    def __enter__(self):
-        self.process = subprocess.Popen(
-            ["fuzzel", "--dmenu", "--layer=top", "--anchor=top", "--lines=0", "--keyboard-focus=on-demand",
-             "--no-exit-on-keyboard-focus-loss"],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.process.stdin.close()
-        self.area = until(layers, "the bar")[0]
-        return self
-
-    def __exit__(self, *_):
-        self.process.kill()
-        self.process.wait()
-        until(lambda: not layers(), "the bar to close")
 
 
 def dropped(agent, log, point, clear):
@@ -511,7 +582,7 @@ def reaches_under_a_bar_that_fullscreen_hides(windows):
     def fullscreen(action):
         dispatch(f"hl.dsp.window.fullscreen({{mode = 'fullscreen', action = '{action}', window = 'address:{address}'}})")
 
-    with Bar() as bar:
+    with omarchy_bar() as bar:
         fullscreen("set")
         until(lambda: find(address)["size"] == [1280, 720], "fullscreen")
         until(lambda: [a["alpha"] for a in layers()] == [0], f"the bar to be hidden: {layers()}")
@@ -521,7 +592,7 @@ def reaches_under_a_bar_that_fullscreen_hides(windows):
         point = [bar.area["x"] + bar.area["w"] // 2, bar.area["y"] + bar.area["h"] // 2]
         delivered(agent, log, point)
     # One that appears afterwards is shown over the window, and takes its input.
-    with Bar() as bar:
+    with omarchy_bar() as bar:
         until(lambda: [a["alpha"] for a in layers()] == [1], f"the new bar to be shown: {layers()}")
         focus(window)
         dropped(agent, log, [bar.area["x"] + bar.area["w"] // 2, bar.area["y"] + bar.area["h"] // 2], (600, 400))
@@ -611,8 +682,10 @@ def releases_held_input_on_eof_and_sigterm(windows):
         try:
             until(lambda: buttons(log()).count(("272", "1")) > before[1] and len(keys(log(), 1)) > before[0], "held input")
         except AssertionError:
-            raise AssertionError((end, before, buttons(log()), keys(log(), 1), agent.error(), cursor(), active(),
-                                  find(window["address"]), layers(), log()[-800:]))
+            running = agent.error()
+            agent.stop()
+            raise AssertionError((end, before, buttons(log()), keys(log(), 1), running, agent.process.stderr.read(),
+                                  cursor(), active(), find(window["address"]), layers(), log()[-800:]))
         if end == "eof":
             agent.process.stdin.close()
         else:

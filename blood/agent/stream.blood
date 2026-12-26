@@ -5,9 +5,8 @@ namespace stream
 
 const FRAME_NS: u64 = 33000000
 const TICK_MS: i32 = 5
-/// Consumer packets acted on in one turn, and how long they may take, so that
-/// frames and signals keep their turn. Wheel steps are cheap: they are gathered.
-const MAX_COMMANDS: u32 = 32
+/// Consumer packets read in one turn, and how long acting on them may take, so
+/// that frames and signals keep their turn.
 const MAX_PACKETS: u32 = 1024
 const INPUT_NS: u64 = 10000000
 const STDIN: i32 = 0
@@ -106,8 +105,8 @@ priv fn Stream.perform(mut s: Stream, command: transport.Command) -> bool needs 
 /// Send on the wheel steps gathered so far, after one look at what they reach.
 priv fn Stream.scroll(mut s: Stream) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     if s.wheel.is_empty() { return }
+    // Only a consumer offered input can have sent any.
     let wheel = std.mem.replace(mut s.wheel, Vec.new<u8>())
-    if !s.allow_input { return }
     try { s.input.scroll(mut s.hyprland, mut s.wayland, wheel)? } catch {
         sys.Failed { reason } => {
             s.abandon_input()
@@ -132,7 +131,6 @@ priv fn Stream.resize(mut s: Stream, width: u32, height: u32) needs { sys.Shim, 
 priv fn Stream.receive(mut s: Stream) -> (bool, bool) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     let release = false
     let closed = false
-    let commands: u32 = 0
     let started = std.sys.Clock.now()
     s.backlog = true
     for _ in 0..MAX_PACKETS {
@@ -153,8 +151,7 @@ priv fn Stream.receive(mut s: Stream) -> (bool, bool) needs { sys.Shim, std.os.L
                 if !s.wheel.is_empty() && command is .Inject(.Motion { x, y }) && s.input.at(x, y) { continue }
                 s.scroll()?
                 if s.perform(command)? { release = true }
-                commands += 1
-                if commands >= MAX_COMMANDS || std.sys.Clock.now() - started >= INPUT_NS { break }
+                if std.sys.Clock.now() - started >= INPUT_NS { break }
             }
             .Empty => {
                 closed = true

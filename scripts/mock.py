@@ -328,7 +328,8 @@ class Hyprland:
         self.focus_moves = True  # whether a focus dispatch takes effect
         self.resizes = True  # whether a resize dispatch takes effect
         self.pointer = (0, 0)  # the cursor, moved by movecursor
-        self.options = {"input:follow_mouse": 1}
+        self.options = {"input:follow_mouse": 1, "general:resize_on_border": 0}
+        self.lock = None  # where a pointer lock keeps the cursor
         self.delay = 0  # seconds taken to answer each request
         self.after = {}  # request prefix -> function to run once, after answering it
         self._lock = threading.Lock()
@@ -403,7 +404,8 @@ class Hyprland:
         if request == "j/layers":
             return b"{}"
         if request == "j/cursorpos":
-            return json.dumps({"x": self.pointer[0], "y": self.pointer[1]}, indent=4).encode()
+            x, y = self.lock or self.pointer
+            return json.dumps({"x": x, "y": y}, indent=4).encode()
         if request.startswith("j/getoption "):
             name = request.split(" ", 1)[1]
             if name not in self.options:
@@ -417,7 +419,7 @@ class Hyprland:
                 return b'error: [string "return hl.dispatch(...)"]:1: \')\' expected\n'
             command = from_lua(command)
         if self.dispatch_reply == "ok":
-            if command.startswith("movecursor "):
+            if command.startswith("movecursor "):  # a locked cursor is put back: see cursorpos
                 self.pointer = tuple(int(v) for v in command.split()[1:])
             if command.startswith("focuswindow address:"):
                 if self.focus_moves:
@@ -513,11 +515,12 @@ class Fixture:
         assert status == 0, (status, err)
         return packets(out)
 
-    def stream(self, allow_input=False, window=ADDRESS, display="wayland-test", handshake=True, read=True, ignoring=None):
+    def stream(self, allow_input=False, window=ADDRESS, display="wayland-test", handshake=True, read=True,
+               ignoring=None, errors=subprocess.PIPE):
         args = ["--wayland-display", display, "--instance", "test", "--window", window]
         if allow_input:
             args.append("--allow-input")
-        stream = Stream(self, args, read, ignoring)
+        stream = Stream(self, args, read, ignoring, errors)
         self.processes.append(stream)
         if read:
             stream.hello()
@@ -527,7 +530,7 @@ class Fixture:
 
 
 class Stream:
-    def __init__(self, fixture, args, read, ignoring=None):
+    def __init__(self, fixture, args, read, ignoring=None, errors=subprocess.PIPE):
         command = [fixture.agent, *args]
         if ignoring is not None:
             # The shell ignores the signal for the agent. A preexec_fn would run
@@ -535,7 +538,7 @@ class Stream:
             command = ["/bin/sh", "-c", f'trap "" {int(ignoring)}; exec "$@"', "sh", *command]
         self.process = subprocess.Popen(
             command, env={"XDG_RUNTIME_DIR": fixture.runtime},
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
         )
         self.raw = bytearray()
         self.events = queue.Queue()
@@ -638,6 +641,7 @@ class Stream:
             self._reader.join(2)
         for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
             try:
-                pipe.close()
+                if pipe:
+                    pipe.close()
             except OSError:
                 pass
