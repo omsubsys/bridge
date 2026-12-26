@@ -78,6 +78,10 @@ class Compositor:
         self.format = 1  # XRGB8888
         self.y_invert = False
         self.fail_capture = False
+        self.fail_next = 0  # refuse this many captures, then serve again
+        self.stall = False  # stop reading, as a hung compositor does
+        self.hold_sync = False  # leave wl_display.sync unanswered
+        self.held_syncs = []
         self.auto = True  # serve every capture at once; otherwise one per allow()
         self.globals = list(GLOBALS)
         self.log = []  # (interface, request, args)
@@ -121,6 +125,15 @@ class Compositor:
             body = struct.pack("<III", 1, code, len(text)) + text + b"\0" * (-len(text) % 4)
             self._send(1, 0, body)
 
+    def answer_syncs(self):
+        with self._lock:
+            self.hold_sync = False
+            for callback in self.held_syncs:
+                self._send(callback, 0, struct.pack("<I", 0))
+                self._delete(callback)
+            self.held_syncs.clear()
+            self._flush()
+
     def disconnect(self):
         with self._lock:
             if self._client:
@@ -150,6 +163,9 @@ class Compositor:
         self._out = bytearray()
         buffer, fds = bytearray(), []
         while not self._stop:
+            if self.stall and self._client:
+                time.sleep(0.005)
+                continue
             sockets = [self._client or self._server]
             ready, _, _ = select.select(sockets, [], [], 0.002)
             with self._lock:
@@ -206,7 +222,10 @@ class Compositor:
         assert at == len(body), f"{name} has {len(body) - at} unread bytes"
         self.log.append((interface, name, [None if k == "h" else a for k, a in zip(signature, args)]))
 
-        if name == "sync":
+        if name == "sync" and self.hold_sync:
+            self.objects[args[0]] = "wl_callback"
+            self.held_syncs.append(args[0])
+        elif name == "sync":
             self.objects[args[0]] = "wl_callback"
             self._send(args[0], 0, struct.pack("<I", 0))
             self._delete(args[0])
@@ -262,14 +281,21 @@ class Compositor:
         assert obj not in self.objects, f"object {obj} is still alive"
         self.objects[obj] = interface
 
+    def alive(self, interface):
+        with self._lock:
+            return sum(1 for kind in self.objects.values() if kind == interface)
+
     def _serve(self):
-        while self._waiting and (self.auto or self._credits or self.fail_capture):
+        while self._waiting and (self.auto or self._credits or self.fail_capture or self.fail_next):
             frame = self._waiting.pop(0)
             if frame not in self.objects:
                 continue
-            if not self.auto and not self.fail_capture:
+            fail = self.fail_capture or self.fail_next > 0
+            if self.fail_next:
+                self.fail_next -= 1
+            elif not self.auto and not fail:
                 self._credits -= 1
-            if self.fail_capture:
+            if fail:
                 self._send(frame, 4)
                 continue
             stride = self.width * 4 + self.stride_padding
@@ -288,6 +314,9 @@ class Hyprland:
         self.lua = False  # answer `dispatch` as Hyprland 0.55 and later do
         self.scale = 1.0
         self.replies = {}  # request -> raw reply
+        self.focus_moves = True  # whether a focus dispatch takes effect
+        self.resizes = True  # whether a resize dispatch takes effect
+        self.after = {}  # request prefix -> function to run once, after answering it
         self._lock = threading.Lock()
         self._listeners = []
         self._servers = []
@@ -331,10 +360,13 @@ class Hyprland:
                 request = b""
                 while chunk := stream.recv(4096):
                     request += chunk
+                text = request.decode()
                 try:
-                    stream.sendall(self._reply(request.decode()))
+                    stream.sendall(self._reply(text))
                 except OSError:
                     pass
+                for prefix in [p for p in self.after if text.startswith(p)]:
+                    self.after.pop(prefix)()
 
     def _reply(self, request):
         with self._lock:
@@ -356,8 +388,9 @@ class Hyprland:
                 command = from_lua(command)
             if self.dispatch_reply == "ok":
                 if command.startswith("focuswindow address:"):
-                    self.active = command.split(":", 1)[1]
-                elif command.startswith("resizewindowpixel exact "):
+                    if self.focus_moves:
+                        self.active = command.split(":", 1)[1]
+                elif command.startswith("resizewindowpixel exact ") and self.resizes:
                     width, height = command.split(" ")[2], command.split(" ")[3].split(",")[0]
                     self.clients[0]["size"] = [int(width), int(height)]
             return (self.dispatch_reply + "\n").encode()
@@ -380,6 +413,7 @@ def client(**changes):
     value = {
         "address": ADDRESS, "mapped": True, "hidden": False, "at": [100, 200], "size": [96, 64],
         "title": "Fixture Window", "class": "fixture", "monitor": 0,
+        "floating": False, "workspace": {"id": 1, "name": "1"},
     }
     value.update(changes)
     return value
@@ -447,11 +481,11 @@ class Fixture:
         assert status == 0, (status, err)
         return packets(out)
 
-    def stream(self, allow_input=False, window=ADDRESS, display="wayland-test", handshake=True, read=True):
+    def stream(self, allow_input=False, window=ADDRESS, display="wayland-test", handshake=True, read=True, before=None):
         args = ["--wayland-display", display, "--instance", "test", "--window", window]
         if allow_input:
             args.append("--allow-input")
-        stream = Stream(self, args, read)
+        stream = Stream(self, args, read, before)
         self.processes.append(stream)
         if read:
             stream.hello()
@@ -461,9 +495,9 @@ class Fixture:
 
 
 class Stream:
-    def __init__(self, fixture, args, read):
+    def __init__(self, fixture, args, read, before=None):
         self.process = subprocess.Popen(
-            [fixture.agent, *args], env={"XDG_RUNTIME_DIR": fixture.runtime},
+            [fixture.agent, *args], env={"XDG_RUNTIME_DIR": fixture.runtime}, preexec_fn=before,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         self.raw = bytearray()

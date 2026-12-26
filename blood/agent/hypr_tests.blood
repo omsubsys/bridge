@@ -100,11 +100,72 @@ test "monitor scale is read for the client's monitor" {
 }
 
 test "frame pixels map into logical pixels" {
-    assert logical(95, 100, 96) == 95
-    assert logical(96, 100, 96) == 96
-    assert logical(191, 200, 96) == 95
-    assert logical(192, 200, 96) == 96
-    // 758 logical pixels at 4/3 are 1011 wide, and 133 percent is a little low.
-    assert logical(1010, 133, 758) == 757
-    assert logical(1200, 133, 758) == 902
+    assert logical(95, 96, 96) == 95
+    assert logical(191, 96, 192) == 95
+    assert logical(0, 96, 192) == 0
+    // 1920 logical pixels at 5/3 are 3200 wide, and 1.67 is a little high.
+    assert logical(3000, 1920, 3200) == 1800
+    assert logical(3199, 1920, 3200) == 1919
+}
+
+test "frame sizes are unscaled by the exact scale behind the reported one" {
+    assert unscaled(3200, 167) == 1920
+    assert unscaled(2560, 133) == 1920
+    assert unscaled(120, 200) == 60
+    assert unscaled(96, 100) == 96
+}
+
+priv fn clients(reply: str) -> Vec<Client> fails { sys.Failed } {
+    parse_clients(std.bytes.of_str(reply).view_of())?
+}
+
+priv fn monitors(reply: str) -> Vec<Monitor> {
+    parse_monitors(std.bytes.of_str(reply).view_of())
+}
+
+priv fn layers(reply: str, seen: Vec<Monitor>) -> Vec<Area> {
+    parse_layers(std.bytes.of_str(reply).view_of(), seen)
+}
+
+test "a window is reached only where nothing is drawn over it" {
+    let two = clients(r#"[
+        {"address":"1","mapped":true,"at":[0,0],"size":[400,400],"monitor":0,"floating":false,"workspace":{"name":"1"}},
+        {"address":"2","mapped":true,"at":[100,100],"size":[100,100],"monitor":0,"floating":true,"workspace":{"name":"1"}},
+        {"address":"3","mapped":true,"at":[150,150],"size":[100,100],"monitor":0,"floating":true,"workspace":{"name":"1"}},
+        {"address":"4","mapped":true,"at":[0,0],"size":[400,400],"monitor":0,"floating":true,"workspace":{"name":"2"}}
+    ]"#)?
+    let one = monitors(r#"[{"id":0,"name":"A","width":800,"height":600,"scale":1,"activeWorkspace":{"name":"1"},"specialWorkspace":{"name":""}}]"#)
+    let none = Vec.new<Area>()
+    // The tiled window, around the floating ones and under them.
+    assert under_pointer(two, 0, one, none, 50, 50)
+    assert !under_pointer(two, 0, one, none, 120, 120)
+    // Just outside a floating window is still its border.
+    assert !under_pointer(two, 0, one, none, 95, 150)
+    // Later floating windows are on top.
+    assert under_pointer(two, 1, one, none, 120, 120)
+    assert !under_pointer(two, 1, one, none, 180, 180)
+    assert under_pointer(two, 2, one, none, 180, 180)
+    // A window on a workspace that is not shown is not reached at all.
+    assert !under_pointer(two, 3, one, none, 300, 300)
+}
+
+test "fullscreen, pinned, special and layer surfaces go over windows" {
+    let all = clients(r#"[
+        {"address":"1","mapped":true,"at":[0,0],"size":[800,600],"monitor":0,"fullscreen":2,"workspace":{"name":"1"}},
+        {"address":"2","mapped":true,"at":[10,10],"size":[100,100],"monitor":0,"floating":true,"workspace":{"name":"1"}},
+        {"address":"3","mapped":true,"at":[300,300],"size":[100,100],"monitor":0,"floating":true,"pinned":true,"workspace":{"name":"9"}},
+        {"address":"4","mapped":true,"at":[0,0],"size":[800,600],"monitor":0,"workspace":{"name":"1"}}
+    ]"#)?
+    let one = monitors(r#"[{"id":0,"name":"A","width":1600,"height":1200,"scale":2.00,"activeWorkspace":{"name":"1"}}]"#)
+    let none = Vec.new<Area>()
+    assert under_pointer(all, 0, one, none, 50, 50)
+    assert !under_pointer(all, 0, one, none, 350, 350)
+    assert !under_pointer(all, 3, one, none, 500, 500)
+    assert !under_pointer(all, 1, one, none, 50, 50)
+    let bar = layers(r#"{"A":{"levels":{"0":[{"x":0,"y":0,"w":800,"h":600}],"2":[{"x":0,"y":0,"w":800,"h":30}],"3":[{"x":0,"y":0,"w":800,"h":600}]}}}"#, one)
+    assert bar.len() == 1
+    assert !under_pointer(all, 0, one, bar, 50, 20)
+    assert under_pointer(all, 0, one, bar, 50, 31)
+    let dimmed = monitors(r#"[{"id":0,"name":"A","activeWorkspace":{"name":"1"},"specialWorkspace":{"name":"special:x"}}]"#)
+    assert !under_pointer(all, 0, dimmed, none, 50, 50)
 }

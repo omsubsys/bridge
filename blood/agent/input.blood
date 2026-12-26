@@ -16,6 +16,8 @@ pub struct State {
     /// Held core buttons 1 to 3, ascending.
     priv buttons: Vec<u8>
     priv position: Option<(u32, u32)>
+    /// The size of the last frame sent, which pointer coordinates are in.
+    priv frame: Option<(u32, u32)>
     priv locked: u32
     priv started: u64
 }
@@ -27,6 +29,7 @@ pub fn State.new(address: u64, window: u32, started: u64) -> State {
         keys: Vec.new<Held>()
         buttons: Vec.new<u8>()
         position: .None
+        frame: .None
         locked: 0
         started: started
     }
@@ -78,30 +81,57 @@ pub fn State.release(mut s: State, mut w: wayland.Session) needs { std.sys.Clock
     w.modifiers(s.depressed(), s.locked)
 }
 
+/// Pointer coordinates are in the last frame sent from now on.
+pub fn State.framed(mut s: State, width: u32, height: u32) {
+    s.frame = .Some((width, height))
+}
+
 /// The window and where the frame coordinate `x, y` falls in it, in logical
-/// pixels.
-priv fn State.locate(s: State, h: hypr.Hyprland, x: u32, y: u32) -> (hypr.Client, i64, i64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+/// pixels, or nothing if that is outside the frame. Before the first frame the
+/// coordinates are the window's own.
+priv fn State.find(s: State, h: hypr.Hyprland, x: u32, y: u32) -> Option<(hypr.Client, i64, i64)> needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     let .Some(client) = h.window(s.window)? else {
         fail sys.Failed { reason: "selected window vanished" }
     }
-    let width = client.pixel_width()?.to_u64()
-    let height = client.pixel_height()?.to_u64()
-    let percent = h.scale_percent(client)
-    let local_x = hypr.logical(x, percent, width)
-    let local_y = hypr.logical(y, percent, height)
-    if local_x >= width || local_y >= height {
-        fail sys.Failed { reason: "pointer outside window" }
+    let width = client.pixel_width()?
+    let height = client.pixel_height()?
+    let (frame_width, frame_height) = s.frame ?? (width, height)
+    if x >= frame_width || y >= frame_height {
+        return .None
     }
-    (move client, local_x.to_i64(), local_y.to_i64())
+    let local_x = hypr.logical(x, width.to_u64(), frame_width).to_i64()
+    let local_y = hypr.logical(y, height.to_u64(), frame_height).to_i64()
+    .Some((move client, local_x, local_y))
 }
 
-priv fn State.warp(s: State, mut h: hypr.Hyprland, x: u32, y: u32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
-    let (client, local_x, local_y) = s.locate(h, x, y)?
+priv fn State.locate(s: State, h: hypr.Hyprland, x: u32, y: u32) -> (hypr.Client, i64, i64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let .Some(found) = s.find(h, x, y)? else {
+        fail sys.Failed { reason: "pointer outside window" }
+    }
+    move found
+}
+
+/// The desktop position of a point inside the window.
+priv fn desktop(client: hypr.Client, local_x: i64, local_y: i64) -> (i64, i64) fails { sys.Failed } {
     let max: i64 = std.i64.MAX
     if client.x > max - local_x || client.y > max - local_y {
         fail sys.Failed { reason: "pointer coordinate overflow" }
     }
-    h.move_cursor(client.x + local_x, client.y + local_y)?
+    (client.x + local_x, client.y + local_y)
+}
+
+priv fn State.warp(s: State, mut h: hypr.Hyprland, x: u32, y: u32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let (client, local_x, local_y) = s.locate(h, x, y)?
+    let (global_x, global_y) = desktop(client, local_x, local_y)?
+    h.move_cursor(global_x, global_y)?
+}
+
+/// Whether the frame coordinate `x, y` is inside the window with nothing over
+/// it, so that the pointer there reaches it.
+priv fn State.exposed(s: State, h: hypr.Hyprland, x: u32, y: u32) -> bool needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let .Some((client, local_x, local_y)) = s.find(h, x, y)? else { return false }
+    let (global_x, global_y) = desktop(client, local_x, local_y)?
+    h.reaches(s.window, global_x, global_y)?
 }
 
 priv fn State.motion(mut s: State, mut h: hypr.Hyprland, x: u32, y: u32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
@@ -112,15 +142,27 @@ priv fn State.motion(mut s: State, mut h: hypr.Hyprland, x: u32, y: u32) needs {
     s.warp(mut h, x, y)?
 }
 
+/// Scroll the selected window at the last pointer position. Scrolling never
+/// focuses a window, and is dropped unless it can only reach the selected one.
+priv fn State.scroll(s: State, mut h: hypr.Hyprland, mut w: wayland.Session, button: u8) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let .Some((x, y)) = s.position else { return }
+    // Looked at before moving, so the pointer is not put on another window.
+    if !s.exposed(h, x, y)? { return }
+    if !s.focused(h)? && !h.pointer_follows()? { return }
+    s.warp(mut h, x, y)?
+    if !s.exposed(h, x, y)? { return }
+    // 15 units up or down, in 24.8 fixed point.
+    w.scroll(s.time(), if button == 4 { -3840 } else { 3840 })
+    w.pointer_frame()
+}
+
 priv fn State.click(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, button: u8, pressed: bool) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     if button < 1 || button > 5 {
         fail sys.Failed { reason: "only core buttons 1 through 5 are supported" }
     }
     if button > 3 {
         if pressed {
-            // 15 units up or down, in 24.8 fixed point.
-            w.scroll(s.time(), if button == 4 { -3840 } else { 3840 })
-            w.pointer_frame()
+            s.scroll(mut h, mut w, button)?
         }
         return
     }
@@ -131,10 +173,14 @@ priv fn State.click(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, 
         let .Some((x, y)) = s.position else {
             fail sys.Failed { reason: "pointer position unknown before button press" }
         }
+        let _ = s.locate(h, x, y)?
+        // A press on a covered part of the window is dropped.
+        if !s.exposed(h, x, y)? { return }
         s.warp(mut h, x, y)?
         if h.active_address()? != .Some(s.address) {
             fail sys.Failed { reason: "selected window is not focused" }
         }
+        if !s.exposed(h, x, y)? { return }
         w.button(s.time(), linux_button(button), true)
         w.pointer_frame()
         if !s.buttons.contains(button) {

@@ -48,7 +48,7 @@ priv fn Stream.release(mut s: Stream) needs { std.sys.Clock } {
 }
 
 /// Release held input and send it, ignoring a compositor that has gone.
-priv fn Stream.abandon_input(mut s: Stream) needs { sys.Shim, std.sys.Clock } {
+priv fn Stream.abandon_input(mut s: Stream) needs { sys.Shim, std.os.Libc, std.sys.Clock } {
     s.release()
     let _ = try s.wayland.flush()
 }
@@ -76,7 +76,11 @@ priv fn Stream.publish(mut s: Stream, move message: protocol.Message) fails { sy
 priv fn Stream.perform(mut s: Stream, command: transport.Command) -> bool needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     match command {
         .Nothing => ()
-        .Release => return true
+        .Release => {
+            // Only Pause asks for a release here.
+            s.out.discard_frames()
+            return true
+        }
         .Resize { width, height } => s.resize(width, height)?
         .Inject(event) => if s.allow_input {
             try { s.input.apply(mut s.hyprland, mut s.wayland, event)? } catch {
@@ -97,9 +101,7 @@ priv fn Stream.resize(mut s: Stream, width: u32, height: u32) needs { sys.Shim, 
     } else {
         100
     }
-    let target_width = (width.to_u64() * 100 + percent / 2) / percent
-    let target_height = (height.to_u64() * 100 + percent / 2) / percent
-    s.hyprland.resize_window(s.address, target_width, target_height)?
+    s.hyprland.resize_window(s.address, hypr.unscaled(width, percent), hypr.unscaled(height, percent))?
 }
 
 /// Apply up to 32 consumer packets. Returns whether input must be released and
@@ -129,7 +131,7 @@ priv fn Stream.destroyed(mut s: Stream) -> Step fails { sys.Failed } {
     .Destroyed
 }
 
-priv fn Stream.hyprland_events(mut s: Stream, move events: Vec<hypr.Event>) -> Step needs { sys.Shim, std.sys.Clock } fails { sys.Failed } {
+priv fn Stream.hyprland_events(mut s: Stream, move events: Vec<hypr.Event>) -> Step needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     for event in events {
         match event {
             .Closed(address) => if address == s.address {
@@ -241,15 +243,32 @@ priv fn Stream.turn(mut s: Stream, mut scratch: std.bytes.Bytes, mut arrived: Ve
     if s.wayland.take_frame() is .Some(frame) {
         if s.consumer.negotiated && !s.consumer.paused && !s.hidden {
             s.failures = 0
-            let update = std.bytes.Bytes.new()
-            let window = protocol.Message.Window { width: frame.width, height: frame.height, title: s.title.clone() }
-            transport.encode(s.consumer.generation, transport.WINDOW, window, mut update)?
-            let pixels = protocol.Message.Frame { width: frame.width, height: frame.height, rgba: frame.rgba.clone() }
-            transport.encode(s.consumer.generation, transport.WINDOW, pixels, mut update)?
-            s.out.publish(update)
+            s.publish_frame(frame)?
         }
+        frame.discard()
     }
     .Go
+}
+
+/// Queue a Window and Frame pair. The frame header is written here so that the
+/// pixels go straight from shared memory into the output.
+priv fn Stream.publish_frame(mut s: Stream, frame: wayland.Frame) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+    let size = frame.width.to_u64() * frame.height.to_u64() * 4
+    let update = std.bytes.Bytes.new()
+    // Room for both headers and the longest title.
+    update.reserve(size + protocol.MAX_TEXT + 80)
+    let window = protocol.Message.Window { width: frame.width, height: frame.height, title: s.title.clone() }
+    transport.encode(s.consumer.generation, transport.WINDOW, window, mut update)?
+    let header = protocol.Header { kind: 4, size: (size + 8).to_u32(), generation: s.consumer.generation, window: transport.WINDOW }
+    let .Some(head) = protocol.encode(header) else {
+        fail sys.Failed { reason: "invalid message payload" }
+    }
+    update.push_bytes(head.view_of())
+    update.push_u32_le(frame.width)
+    update.push_u32_le(frame.height)
+    frame.read_into(mut update)?
+    s.out.publish_frame(update)
+    s.input.framed(frame.width, frame.height)
 }
 
 /// Deliver the terminal state when possible, but never hang on a stalled

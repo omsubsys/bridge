@@ -104,12 +104,22 @@ compatibility with `x11-bridge`).
 
 ## Input
 
-Pointer coordinates are pixels of the frame. On a scaled monitor the agent
-converts them to Hyprland's logical pixels. Pointer motion is warped to the
+Pointer coordinates are pixels of the frame. The agent converts them to
+Hyprland's logical pixels by the ratio of the window's size to the frame's, so
+monitor scaling, fractional too, maps exactly. Pointer motion is warped to the
 desktop position through Hyprland only while the selected window is focused or
 a button is held; an unfocused click focuses the selected window first. Core
 buttons 1 through 5 are accepted (1 left, 2 middle, 3 right; 4/5 emit wheel
-axis events).
+axis events). Coordinates outside the frame are rejected.
+
+A scroll moves the pointer to its last position in the window without focusing
+it. A scroll or button press is dropped if something else would receive it
+there: another window, a panel or popup, or a workspace that is not shown. With
+`input:follow_mouse = 0` a scroll also needs the window focused. Hyprland has no
+query for what is under the pointer, so the agent works it out from the window,
+monitor and layer lists. It cannot see a layer surface that fills its monitor,
+such as a launcher's backdrop, or another window's menu that reaches over this
+one.
 
 Keyboard input accepts level-zero keysyms with explicit modifier key presses,
 matching `x11-bridge`. Keys are translated through the embedded US `pc105`
@@ -139,13 +149,14 @@ Both run in CI.
 protocol package's tests at the locked commit, and `scripts/e2e.py`: the built
 agent against a mock compositor and mock Hyprland sockets. It covers the
 catalogue, pixel conversion, the handshake, input and every path that releases
-it, pause, hide, close, limits, errors and exit statuses.
+it, pause, hide, close, limits, errors and exit statuses, and a compositor that
+stops reading.
 
 `sh scripts/test-hyprland.sh` (x86-64, needs `sudo modprobe vkms`) runs
 `scripts/hyprland/guest.py` against Hyprland 0.57.2 in a container with software
 rendering and real client windows: captured pixels, typed text, keysyms,
-clicks, scrolling, release on EOF and `SIGTERM`, resize, title and close, a
-hidden workspace and a scaled monitor.
+clicks, scrolling, covered and hidden windows, release on EOF and `SIGTERM`,
+resize, title and close, and whole and fractional monitor scales.
 
 Not yet covered: a physical Omarchy desktop, with GPU capture formats, its
 configuration and its latency. To check one, in an Omarchy terminal:

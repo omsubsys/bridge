@@ -108,14 +108,35 @@ pub struct Outbox {
     /// Bytes of `current` already written.
     priv sent: u64
     priv queued: Option<std.bytes.Bytes>
+    /// Whether `current` and `queued` are frames, which Pause discards.
+    priv current_frame: bool
+    priv queued_frame: bool
 }
 
 pub fn Outbox.new(move first: std.bytes.Bytes) -> Outbox {
-    Outbox { current: first, sent: 0, queued: .None }
+    Outbox { current: first, sent: 0, queued: .None, current_frame: false, queued_frame: false }
 }
 
 pub fn Outbox.publish(mut o: Outbox, move update: std.bytes.Bytes) {
     o.queued = .Some(update)
+    o.queued_frame = false
+}
+
+pub fn Outbox.publish_frame(mut o: Outbox, move update: std.bytes.Bytes) {
+    o.queued = .Some(update)
+    o.queued_frame = true
+}
+
+/// Drop the frames not yet begun. One partly written has to be finished.
+pub fn Outbox.discard_frames(mut o: Outbox) {
+    if o.queued_frame {
+        o.queued = .None
+        o.queued_frame = false
+    }
+    if o.current_frame && o.sent == 0 {
+        o.current = std.bytes.Bytes.new()
+        o.current_frame = false
+    }
 }
 
 pub fn Outbox.pending(o: Outbox) -> bool {
@@ -128,6 +149,8 @@ pub fn Outbox.next(mut o: Outbox) -> [u8] {
         if std.mem.take(mut o.queued) is .Some(update) {
             o.current = update
             o.sent = 0
+            o.current_frame = o.queued_frame
+            o.queued_frame = false
         }
     }
     o.current.view_range(o.sent, std.num.min(o.current.len(), o.sent + 1048576))

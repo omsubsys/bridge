@@ -8,12 +8,14 @@ pub struct Failed {
 pub extern service Shim {
     fn wb_send(sock: i32, data: [u8], fd: i32) -> i64 = "wb_send";
     fn wb_shm(size: u64) -> i32 = "wb_shm";
-    fn wb_read_shm(fd: i32, mut out: [u8]) -> i32 = "wb_read_shm";
     fn wb_write_shm(fd: i32, data: [u8]) -> i32 = "wb_write_shm";
     fn wb_ignored(signal_number: i32) -> i32 = "wb_ignored";
     fn wb_raise(signal_number: i32) = "wb_raise";
     fn wb_strerror(code: i32, mut out: [u8]) -> u64 = "wb_strerror";
 }
+
+/// The other end must accept each message within this long.
+const SEND_NS: u64 = 2000000000
 
 pub const EINTR: i32 = 4
 pub const POLLIN: i16 = 1
@@ -49,14 +51,24 @@ pub fn close(fd: i32) needs { std.os.Libc } {
     }
 }
 
-/// Send everything on a blocking socket, attaching `fd` unless it is negative.
-pub fn send_all(sock: i32, data: [u8], fd: i32) needs { Shim } fails { Failed } {
+/// Send everything, attaching `fd` unless it is negative. A peer that stops
+/// reading is an error, so that it cannot hold the agent.
+pub fn send_all(sock: i32, data: [u8], fd: i32) needs { Shim, std.os.Libc, std.sys.Clock } fails { Failed } {
     let sent: u64 = 0
     let attach = fd
+    let deadline = std.sys.Clock.now() + SEND_NS
     while sent < data.len() {
         let n = Shim.wb_send(sock, data[sent..], attach)
         if n < 0i64 {
-            fail os_error((0i64 - n).to_i32())
+            let code = (0i64 - n).to_i32()
+            if !would_block(code) {
+                fail os_error(code)
+            }
+            if std.sys.Clock.now() >= deadline {
+                fail Failed { reason: "Wayland compositor stopped reading" }
+            }
+            let _ = poll([sock], [POLLOUT], 5)?
+            continue
         }
         sent += n.to_u64()
         attach = -1

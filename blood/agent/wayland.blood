@@ -6,6 +6,8 @@ namespace wayland
 const DISPLAY: u32 = 1
 const SERVER_IDS: u32 = 0xff000000
 const SETTLE_NS: u64 = 500000000
+/// The compositor must answer each step of connecting within this long.
+const CONNECT_NS: u64 = 5000000000
 
 const FREE: u8 = 0
 const CORE: u8 = 1
@@ -71,10 +73,23 @@ priv fn no_pending() -> Pending {
     }
 }
 
+/// A captured frame, still in the shared memory the compositor copied it into.
+/// It must be read or discarded.
 pub struct Frame {
     pub width: u32
     pub height: u32
-    pub rgba: Vec<u8>
+    priv layout: pixels.Layout
+    priv y_invert: bool
+    priv memory: i32
+}
+
+/// Append the frame's `width * height * 4` bytes of RGBA8 to `out`.
+pub fn Frame.read_into(f: Frame, mut out: std.bytes.Bytes) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+    pixels.read(f.layout, f.y_invert, f.memory, mut out)?
+}
+
+pub fn Frame.discard(move f: Frame) needs { std.os.Libc } {
+    sys.close(f.memory)
 }
 
 pub struct Session {
@@ -90,6 +105,8 @@ pub struct Session {
     priv keyboard: u32
     priv pointer: u32
     priv synced: bool
+    /// Set once a send fails part way: the stream cannot be continued.
+    priv broken: bool
     priv pending: Pending
     priv completed: Option<Frame>
     priv failed: bool
@@ -114,6 +131,7 @@ pub fn Session.closed() -> Session {
         keyboard: 0
         pointer: 0
         synced: false
+        broken: false
         pending: no_pending()
         completed: .None
         failed: false
@@ -121,6 +139,9 @@ pub fn Session.closed() -> Session {
 }
 
 pub fn Session.close(mut s: Session) needs { std.os.Libc } {
+    if s.take_frame() is .Some(frame) {
+        frame.discard()
+    }
     if s.pending.memory >= 0 {
         sys.close(s.pending.memory)
         s.pending.memory = -1
@@ -165,18 +186,29 @@ priv fn Session.request_u32s(mut s: Session, object: u32, opcode: u32, args: [u3
     s.request(object, opcode, body)
 }
 
-pub fn Session.flush(mut s: Session) needs { sys.Shim } fails { sys.Failed } {
+pub fn Session.flush(mut s: Session) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    s.send(-1)?
+}
+
+/// Send what is queued, with `fd` unless it is negative.
+priv fn Session.send(mut s: Session, fd: i32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     if s.out.len() == 0 { return }
     defer s.out.clear()
-    sys.send_all(s.fd, s.out.view_of(), -1)?
+    // After a failure nothing more is sent, and nothing waits again.
+    if s.broken { return }
+    try { sys.send_all(s.fd, s.out.view_of(), fd)? } catch {
+        sys.Failed { reason } => {
+            s.broken = true
+            fail sys.Failed { reason: reason.clone() }
+        }
+    }
 }
 
 /// Send one request that carries a file descriptor.
-priv fn Session.request_with_fd(mut s: Session, object: u32, opcode: u32, args: [u32], fd: i32) needs { sys.Shim } fails { sys.Failed } {
+priv fn Session.request_with_fd(mut s: Session, object: u32, opcode: u32, args: [u32], fd: i32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     s.flush()?
     s.request_u32s(object, opcode, args)
-    defer s.out.clear()
-    sys.send_all(s.fd, s.out.view_of(), fd)?
+    s.send(fd)?
 }
 
 priv fn push_string(mut body: std.bytes.Bytes, text: str) {
@@ -206,12 +238,16 @@ priv fn string_at(body: [u8], at: u64) -> (str, u64) fails { sys.Failed } {
     (text, start + ((length + 3) & ~3u64))
 }
 
+priv fn Session.destroy_capture_objects(mut s: Session) {
+    s.request_u32s(s.pending.buffer, 0, [])
+    s.retire(s.pending.buffer)
+    s.request_u32s(s.pending.pool, 1, [])
+    s.retire(s.pending.pool)
+}
+
 priv fn Session.destroy_capture_memory(mut s: Session) needs { std.os.Libc } {
     if s.pending.memory >= 0 {
-        s.request_u32s(s.pending.buffer, 0, [])
-        s.retire(s.pending.buffer)
-        s.request_u32s(s.pending.pool, 1, [])
-        s.retire(s.pending.pool)
+        s.destroy_capture_objects()
         sys.close(s.pending.memory)
         s.pending.memory = -1
     }
@@ -224,7 +260,7 @@ priv fn Session.destroy_frame(mut s: Session) {
 }
 
 /// Allocate the shared memory the compositor copies into and ask for the copy.
-priv fn Session.copy_frame(mut s: Session) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+priv fn Session.copy_frame(mut s: Session) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     let layout = s.pending.layout
     let _ = pixels.packed_size(layout)?
     let size = layout.stride.to_u64() * layout.height.to_u64()
@@ -243,24 +279,28 @@ priv fn Session.copy_frame(mut s: Session) needs { sys.Shim, std.os.Libc } fails
     s.request_u32s(s.pending.frame, 0, [s.pending.buffer, 1])
 }
 
-priv fn Session.frame_ready(mut s: Session) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+priv fn Session.frame_ready(mut s: Session) needs { std.os.Libc } fails { sys.Failed } {
     if s.pending.memory < 0 {
         fail sys.Failed { reason: "captured frame without a buffer" }
     }
     let layout = s.pending.layout
-    let size = layout.stride.to_u64() * layout.height.to_u64()
-    let data = std.bytes.Bytes.zeroed(size)
-    let status = sys.Shim.wb_read_shm(s.pending.memory, mut data.slice_mut(0, size))
-    if status < 0 {
-        fail sys.os_error(0 - status)
+    if s.take_frame() is .Some(stale) {
+        stale.discard()
     }
-    let rgba = pixels.convert(layout, s.pending.y_invert, data.view_of())?
-    s.completed = .Some(Frame { width: layout.width, height: layout.height, rgba: rgba })
-    s.destroy_capture_memory()
+    s.completed = .Some(Frame {
+        width: layout.width
+        height: layout.height
+        layout: layout
+        y_invert: s.pending.y_invert
+        memory: s.pending.memory
+    })
+    // The frame keeps the shared memory; the compositor's objects can go now.
+    s.destroy_capture_objects()
+    s.pending.memory = -1
     s.destroy_frame()
 }
 
-priv fn Session.frame_event(mut s: Session, opcode: u32, body: [u8]) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+priv fn Session.frame_event(mut s: Session, opcode: u32, body: [u8]) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     match opcode {
         0 => {
             s.pending.layout = pixels.Layout {
@@ -290,7 +330,7 @@ priv fn Session.frame_event(mut s: Session, opcode: u32, body: [u8]) needs { sys
     }
 }
 
-priv fn Session.event(mut s: Session, object: u32, opcode: u32, body: [u8]) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+priv fn Session.event(mut s: Session, object: u32, opcode: u32, body: [u8]) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     let kind = if object.to_u64() < s.kinds.len() { s.kinds[object.to_u64()] } else { FREE }
     if kind == CORE {
         if opcode == 0 {
@@ -325,7 +365,7 @@ priv fn Session.event(mut s: Session, object: u32, opcode: u32, body: [u8]) need
 }
 
 /// Handle every complete event already received.
-priv fn Session.dispatch(mut s: Session) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+priv fn Session.dispatch(mut s: Session) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     let at: u64 = 0
     while s.inbox.len() - at >= 8 {
         let data = s.inbox.view_of()
@@ -357,19 +397,31 @@ priv fn Session.receive(mut s: Session, mut scratch: std.bytes.Bytes) needs { sy
 }
 
 /// Read once and handle the events.
-pub fn Session.pump(mut s: Session, mut scratch: std.bytes.Bytes) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+pub fn Session.pump(mut s: Session, mut scratch: std.bytes.Bytes) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     s.receive(mut scratch)?
     s.dispatch()?
     s.flush()?
 }
 
-priv fn Session.roundtrip(mut s: Session, mut scratch: std.bytes.Bytes) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+/// Ask the compositor to answer once it has handled what was sent, and wait up
+/// to `limit_ns` for that. Returns whether it did.
+priv fn Session.roundtrip(mut s: Session, mut scratch: std.bytes.Bytes, limit_ns: u64) -> bool needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     let callback = s.allocate(CALLBACK)
     s.synced = false
     s.request_u32s(DISPLAY, 0, [callback])
     s.flush()?
-    while !s.synced {
-        s.pump(mut scratch)?
+    let deadline = std.sys.Clock.now() + limit_ns
+    while !s.synced && std.sys.Clock.now() < deadline {
+        if sys.poll([s.fd], [sys.POLLIN], 5)? != 0 {
+            s.pump(mut scratch)?
+        }
+    }
+    s.synced
+}
+
+priv fn Session.greet(mut s: Session, mut scratch: std.bytes.Bytes) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    if !s.roundtrip(mut scratch, CONNECT_NS)? {
+        fail sys.Failed { reason: "Wayland compositor did not answer in time" }
     }
 }
 
@@ -395,12 +447,12 @@ priv fn Session.bind(mut s: Session, kind: u8, max_version: u32) -> u32 fails { 
 
 /// Connect to the compositor socket and bind what capture needs, plus virtual
 /// input devices when `allow_input` is set.
-pub fn Session.connect(mut s: Session, path: str, allow_input: bool) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+pub fn Session.connect(mut s: Session, path: str, allow_input: bool) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     s.fd = sys.connect_unix(path)?
     let scratch = std.bytes.Bytes.zeroed(65536)
     let registry = s.allocate(REGISTRY)
     s.request_u32s(DISPLAY, 1, [registry])
-    s.roundtrip(mut scratch)?
+    s.greet(mut scratch)?
     s.shm = s.bind(SHM, 1)?
     s.exporter = s.bind(EXPORTER, 2)?
     if allow_input {
@@ -414,10 +466,10 @@ pub fn Session.connect(mut s: Session, path: str, allow_input: bool) needs { sys
         s.request_u32s(pointers, 0, [0, s.pointer])
         s.send_keymap()?
     }
-    s.roundtrip(mut scratch)?
+    s.greet(mut scratch)?
 }
 
-priv fn Session.send_keymap(mut s: Session) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+priv fn Session.send_keymap(mut s: Session) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     // Compositors read the keymap as a C string, so send its terminator.
     let text = keymap.xkb()
     text.push("\0")
@@ -437,22 +489,9 @@ priv fn Session.send_keymap(mut s: Session) needs { sys.Shim, std.os.Libc } fail
 /// Wait until the compositor has handled what was sent. Closing the socket
 /// with requests still unread would discard them, a held key's release included.
 pub fn Session.settle(mut s: Session) needs { sys.Shim, std.os.Libc, std.sys.Clock } {
-    if s.fd < 0 { return }
-    let _ = try s.await_sync()
-}
-
-priv fn Session.await_sync(mut s: Session) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
-    let callback = s.allocate(CALLBACK)
-    s.synced = false
-    s.request_u32s(DISPLAY, 0, [callback])
-    s.flush()?
+    if s.fd < 0 || s.broken { return }
     let scratch = std.bytes.Bytes.zeroed(65536)
-    let deadline = std.sys.Clock.now() + SETTLE_NS
-    while !s.synced && std.sys.Clock.now() < deadline {
-        if sys.poll([s.fd], [sys.POLLIN], 5)? != 0 {
-            s.pump(mut scratch)?
-        }
-    }
+    let _ = try s.roundtrip(mut scratch, SETTLE_NS)
 }
 
 pub fn Session.capturing(s: Session) -> bool {
