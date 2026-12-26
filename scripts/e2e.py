@@ -1217,6 +1217,7 @@ def a_locked_pointer_keeps_a_scroll_from_an_unfocused_window(fixture):
 @test
 def a_click_is_dropped_when_something_else_moved_the_pointer(fixture):
     stream = pointed(fixture)
+    settled(fixture, stream)  # or the motion itself might move the pointer
     fixture.hypr.active = ADDRESS
     # Still on the window, but neither where it was sent nor where it was.
     fixture.hypr.after["dispatch movecursor"] = lambda: setattr(fixture.hypr, "pointer", (106, 206))
