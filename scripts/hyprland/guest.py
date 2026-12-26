@@ -418,16 +418,16 @@ def never_scrolls_what_a_launcher_covers(windows):
         point = [(first[0] + last[0]) // 2, (first[1] + last[1]) // 2]
         focus(other)
         agent.motion(point[0] - left, point[1] - top)
-        before = cursor(), received(log())
+        before = cursor(), received(log)
         agent.scroll()
         time.sleep(0.5)  # nothing observable happens on success
-        assert (cursor(), received(log())) == before and before[0] != point, (before, cursor(), area)
+        assert (cursor(), received(log)) == before and before[0] != point, (before, cursor(), area)
         launcher.kill()
         launcher.wait()
         until(lambda: not [a for o in json.loads(hyprctl("-j", "layers")).values() for a in o["levels"]["2"]],
               "the launcher to close")
         agent.scroll()
-        until(lambda: received(log())[1] >= before[1][1] + 2, "the scroll to arrive")
+        until(lambda: received(log)[1] >= before[1][1] + 2, "the scroll to arrive")
         assert cursor() == point and active() == other["address"], (cursor(), point)
         alive(agent)
         agent.stop()
