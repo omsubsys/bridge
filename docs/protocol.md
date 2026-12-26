@@ -1,7 +1,8 @@
 # wayland-bridge protocol v1
 
-`wayland-bridge-protocol` implements a bounded, versioned protocol for a
-selected Hyprland Wayland window streamed over stdin/stdout. The framing and
+A bounded, versioned protocol for a selected Hyprland Wayland window streamed
+over stdin/stdout. The Blood package `blood/protocol` in `x11-bridge`
+implements it. The framing and
 message set are wire-compatible with `x11-bridge` protocol v1, so an existing
 v1 consumer can read a Wayland catalogue and stream frames. Native rendering,
 SSH profiles and launch policy stay in the consumer.
@@ -101,8 +102,8 @@ Pause and resume are end-to-end:
 
 Consumer `Resize { width, height }` is available only when `CAP_RESIZE` was
 negotiated and the consumer has not paused. It asks Hyprland to resize the
-selected window with `resizewindowpixel exact`; the next capture reports the
-actual dimensions.
+selected window to the logical size matching those frame pixels; the next
+capture reports the actual dimensions.
 
 ## Input contract
 
@@ -111,15 +112,15 @@ events use Hyprland's virtual keyboard protocol with an embedded US `pc105`
 XKB keymap. Keysyms follow the X11-compatible level-zero rule: modifiers are
 explicit key presses (`Shift_L`, `Control_L`, `Alt_L`, `Super_L`, and their
 right-side variants), not levels folded into the main key's keysym. Key events
-are translated to `evdev + 8` XKB keycodes; modifier masks are sent through
-`modifiers`. Lock keys toggle their locked mask. Unknown level-zero keysyms
+are sent as evdev codes (the compositor adds 8 to reach the XKB keycode);
+modifier masks are sent through `modifiers`. Lock keys toggle their locked mask. Unknown level-zero keysyms
 are rejected and terminate the transport.
 
 Pointer events use Hyprland's virtual pointer protocol. Motion is in
-window-local coordinates; button 1 is left, 2 middle, 3 right, and 4/5 emit
+window-local frame pixels; button 1 is left, 2 middle, 3 right, and 4/5 emit
 vertical-axis wheel events. Before a button press on an unfocused window, the
 agent focuses the selected window through Hyprland, warps the pointer to
-`window.at + local`, and checks that the window is focused before sending the
+`window.at + local / scale`, and checks that the window is focused before sending the
 press. Keyboard events are injected only while the selected window has
 keyboard focus; pressing a key without focus releases all held input. Focus
 loss, `Pause`, hide/unmap, transport errors and EOF release keys and buttons

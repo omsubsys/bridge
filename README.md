@@ -1,13 +1,16 @@
 # wayland-bridge
 
-Rust protocol library and Hyprland agent for streaming a native Wayland window
-over stdin/stdout. No xpra dependency or wire compatibility. Native rendering
-and SSH profile management belong to the consumer.
+A Hyprland agent that streams one native Wayland window over stdin/stdout,
+written in [Blood](https://github.com/anomalyco/blood). No xpra dependency or
+wire compatibility. Native rendering and SSH profile management belong to the
+consumer.
 
-`wayland-bridge-protocol` provides catalogue reading, capability negotiation,
-validated frame/lifecycle events and separate read/control handles. Its v1
-framing and message set are wire-compatible with `x11-bridge` protocol v1. See
-[protocol.md](docs/protocol.md).
+The v1 framing and message set are wire-compatible with `x11-bridge` protocol
+v1 (see [protocol.md](docs/protocol.md)). The protocol library, with catalogue
+reading, capability negotiation, validated events and separate read and control
+handles, is the Blood package `blood/protocol` in
+[x11-bridge](https://github.com/omsubsys/x11-bridge). Consumers use that package;
+this repository depends on it too.
 
 `wayland-bridge-agent` targets **Hyprland** (the Wayland compositor used by
 Omarchy). It is the native-Wayland counterpart to `x11-bridge`:
@@ -19,9 +22,9 @@ Omarchy). It is the native-Wayland counterpart to `x11-bridge`:
   X11 Composite path. Window identities are the low 32 bits of the Hyprland
   window address, the same `handle` taken by `capture_toplevel`.
 - With `--allow-input`, input uses Hyprland's virtual keyboard and virtual
-  pointer protocols, with an embedded US `pc105` XKB keymap (parsed by the
-  pure-Rust `wayland-keyboard` crate) and Hyprland IPC for focus, cursor warp and
-  `resizewindowpixel`.
+  pointer protocols, with an embedded US `pc105` XKB keymap, and Hyprland IPC for
+  focus, cursor warp and resize. Both Lua and older `name arguments` dispatchers
+  are spoken.
 - Titles follow Hyprland's event socket while running; initial metadata comes
   from the client list.
 
@@ -33,16 +36,19 @@ backend.
 
 ## Build and run
 
-Rust 1.88 or newer is required. The workspace has no `unsafe` code
-(`unsafe_code = "forbid"`) and the agent and its mock tests build on Linux and
-macOS with pure-Rust Wayland client/server backends. The agent still requires a
-real Hyprland session to capture and inject input.
+Blood 0.0.23 and clang are required. The agent is one static Linux binary for
+x86-64 or ARM64; CI builds both and keeps them as workflow artifacts, and a `v*`
+tag publishes them as a release.
 
 ```sh
-cargo build --workspace --locked
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cd blood
+blood pkg fetch
+blood test --release && blood check && blood lint
+BLOOD_CPU=generic blood build agent.main -o ../wayland-bridge-agent
 ```
+
+That links against the host's C library. For the static binary that CI builds,
+and the mock tests against it, run `sh scripts/test-blood-e2e.sh` (Docker).
 
 The CLI requires the Wayland display socket and the Hyprland instance signature
 explicitly. `WAYLAND_DISPLAY` may be a socket name resolved under an absolute
@@ -51,12 +57,12 @@ selects `$XDG_RUNTIME_DIR/hypr/<signature>/.{socket,socket2}.sock`.
 
 ```sh
 # One-shot binary catalogue. Window ids are low 32-bit Hyprland addresses.
-target/debug/wayland-bridge-agent \
+./wayland-bridge-agent \
   --wayland-display "$WAYLAND_DISPLAY" \
   --instance "$HYPRLAND_INSTANCE_SIGNATURE" > catalogue.bin
 
 # Streaming consumer ... the consumer selects the window id (decimal or 0x hex).
-target/debug/wayland-bridge-agent \
+./wayland-bridge-agent \
   --wayland-display "$WAYLAND_DISPLAY" \
   --instance "$HYPRLAND_INSTANCE_SIGNATURE" \
   --window "$WAYLAND_BRIDGE_WINDOW"
@@ -98,7 +104,8 @@ compatibility with `x11-bridge`).
 
 ## Input
 
-Pointer coordinates are window-local pixels. Pointer motion is warped to the
+Pointer coordinates are pixels of the frame. On a scaled monitor the agent
+converts them to Hyprland's logical pixels. Pointer motion is warped to the
 desktop position through Hyprland only while the selected window is focused or
 a button is held; an unfocused click focuses the selected window first. Core
 buttons 1 through 5 are accepted (1 left, 2 middle, 3 right; 4/5 emit wheel
@@ -106,45 +113,49 @@ axis events).
 
 Keyboard input accepts level-zero keysyms with explicit modifier key presses,
 matching `x11-bridge`. Keys are translated through the embedded US `pc105`
-keymap to `evdev + 8` XKB keycodes; modifier keys update the virtual keyboard
-modifier mask, and lock keys toggle their locked bit. Unsupported keysyms are
-rejected. Keyboard events are injected only while the selected window has
-Hyprland keyboard focus: pressing a key while unfocused releases held input.
-Focus loss, pause, hide/unmap, transport errors and transport EOF release keys
-and buttons held by this transport. `Input::ReleaseAll` releases them
-explicitly.
+keymap to evdev codes; modifier keys update the virtual keyboard modifier mask,
+and lock keys toggle their locked bit. Unsupported keysyms are rejected.
+Keyboard events are injected only while the selected window has Hyprland
+keyboard focus: pressing a key while unfocused releases held input. Focus loss,
+pause, hide/unmap, transport errors, transport EOF and `SIGHUP`, `SIGINT`,
+`SIGQUIT` or `SIGTERM` release keys and buttons held by this transport.
+`Input::ReleaseAll` releases them explicitly.
 
 Input is global desktop input from virtual devices. Physical input, compositor
 shortcuts, grabs by other applications, keyboard layout changes made after
 startup and compositor policies still affect delivery; the agent cannot detect
-or adopt physical keys already held outside the transport. Abrupt process
-termination or compositor failure cannot guarantee input cleanup.
+or adopt physical keys already held outside the transport. `SIGKILL` or
+compositor failure cannot guarantee input cleanup.
 
 `Resize { width, height }` is available when `CAP_RESIZE` is negotiated and the
-consumer is not paused; it dispatches Hyprland's
-`resizewindowpixel exact <width> <height>,address:0x...`.
+consumer is not paused. The size is in frame pixels. A tiled window is sized by
+Hyprland's layout, so it may not take the exact size.
 
 ## Verification
 
-`cargo test --workspace --locked` runs protocol unit/client tests, agent unit
-tests, and mock end-to-end tests. The mock fixture starts a real pure-Rust
-Wayland server implementing `wl_shm`, `hyprland_toplevel_export_v1`, virtual
-keyboard and virtual pointer, plus mock Hyprland request/event sockets. It
-checks:
+Both run in CI.
 
-- catalogue filtering and window metadata;
-- initial full-frame pixels, XRGB8888 -> RGBA8 conversion and payload limits;
-- handshake capability negotiation;
-- pointer click focus/warp/button delivery;
-- level-zero keysym mapping, explicit modifiers and modifier masks;
-- pause releasing held input, resume frames, resize dispatch and window close
-  terminating with `Destroy` and clean process exit.
+`sh scripts/test-blood-e2e.sh` (x86-64 and ARM64) runs the unit tests, the shared
+protocol package's tests at the locked commit, and `scripts/e2e.py`: the built
+agent against a mock compositor and mock Hyprland sockets. It covers the
+catalogue, pixel conversion, the handshake, input and every path that releases
+it, pause, hide, close, limits, errors and exit statuses.
 
-These fixture tests validate the bridge protocol implementation, not real
-compositor behavior. Live acceptance against an authenticated Hyprland/Omarchy
-session (GPU capture formats, real focus/input policy and latency) has not been
-recorded yet. Run the Docker-free test suite anywhere Rust and Unix sockets are
-available; no host desktop or remote machine is used.
+`sh scripts/test-hyprland.sh` (x86-64, needs `sudo modprobe vkms`) runs
+`scripts/hyprland/guest.py` against Hyprland 0.57.2 in a container with software
+rendering and real client windows: captured pixels, typed text, keysyms,
+clicks, scrolling, release on EOF and `SIGTERM`, resize, title and close, a
+hidden workspace and a scaled monitor.
+
+Not yet covered: a physical Omarchy desktop, with GPU capture formats, its
+configuration and its latency. To check one, in an Omarchy terminal:
+
+1. Download the artifact for your machine from the latest CI run on `main` and
+   unpack it.
+2. List windows, then stream one with a v1 consumer:
+   `./wayland-bridge-agent --wayland-display "$WAYLAND_DISPLAY" --instance "$HYPRLAND_INSTANCE_SIGNATURE"`
+3. Add `--window ID --allow-input`, then type, click, scroll, resize a floating
+   window and disconnect while holding a key. Nothing should stay pressed.
 
 ## Private session configuration
 
