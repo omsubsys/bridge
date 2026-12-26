@@ -156,7 +156,7 @@ priv fn State.dropped(mut s: State, why: str) needs { sys.Shim, std.os.Libc, std
     } else {
         "wayland-bridge-agent: dropped $why (and $more more before it)\n"
     }
-    let _ = try say(line)
+    let _: Option<()> = try say(line)
 }
 
 /// Write `line` to standard error if it can be taken without waiting.
