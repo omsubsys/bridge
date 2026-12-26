@@ -1042,7 +1042,9 @@ def a_long_scroll_leaves_frames_and_keys_flowing(fixture):
     assert time.monotonic() - sent < 0.3, time.monotonic() - sent
     assert len(axes(fixture)) == 150
     frames = len(fixture.wayland.requests(name="capture_toplevel")) - captures
-    assert frames > 15 * (sent - started), (frames, sent - started)
+    # About 25 a second here; a loaded CI machine has managed 14, and frames that
+    # wait for the scrolling to stop come to almost none.
+    assert frames > 8 * (sent - started), (frames, sent - started)
 
 
 @test
