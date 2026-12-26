@@ -335,7 +335,8 @@ def never_scrolls_or_clicks_what_covers_the_window(windows):
         agent.click()
         focus(under)
         agent.settle(*clear)
-        assert (received(under_log), received(over_log)) == before, (focused["address"], over_log()[-1500:])
+        assert (received(under_log), received(over_log)) == before, (
+            focused is over, before, received(under_log), received(over_log), find(under["address"]), find(over["address"]))
     # Where nothing covers it, a scroll arrives without moving the focus.
     focus(over)
     scrolled = received(under_log)[1]
@@ -491,7 +492,9 @@ def main():
         except Exception:
             failures += 1
             print("FAIL", function.__name__)
-            print("  " + traceback.format_exc().strip().replace("\n", "\n  ")[-1500:], flush=True)
+            # Where it failed comes first and the message, which can be long, last.
+            text = traceback.format_exc().strip().replace("\n", "\n  ")
+            print("  " + (text if len(text) < 3000 else text[:1500] + "\n  ...\n  " + text[-1500:]), flush=True)
     print(f"{len(CHECKS) - failures} passed, {failures} failed")
     sys.exit(1 if failures else 0)
 
