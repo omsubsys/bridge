@@ -608,7 +608,11 @@ def releases_held_input_on_eof_and_sigterm(windows):
         agent.motion(100, 100)
         agent.button(1, True)
         agent.key(0x62, True)
-        until(lambda: buttons(log()).count(("272", "1")) > before[1] and len(keys(log(), 1)) > before[0], "held input")
+        try:
+            until(lambda: buttons(log()).count(("272", "1")) > before[1] and len(keys(log(), 1)) > before[0], "held input")
+        except AssertionError:
+            raise AssertionError((end, before, buttons(log()), keys(log(), 1), agent.error(), cursor(), active(),
+                                  find(window["address"]), layers(), log()[-800:]))
         if end == "eof":
             agent.process.stdin.close()
         else:
