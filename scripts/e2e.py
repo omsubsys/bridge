@@ -218,13 +218,13 @@ def streams_input_and_lifecycle(fixture):
 
     # Motion on an unfocused window does not move the desktop pointer.
     stream.motion(5, 6)
-    time.sleep(0.08)
-    assert not fixture.hypr.dispatches()
+    settled(fixture, stream)
+    assert not acted(fixture)
 
     # A button press focuses the window, warps the pointer and clicks.
     stream.button(1, True)
     until(lambda: (LEFT_BUTTON, 1) in fixture.wayland.buttons(), "press")
-    assert fixture.hypr.dispatches() == ["focuswindow address:0x12345678", "movecursor 105 206"]
+    assert acted(fixture) == ["focuswindow address:0x12345678", "movecursor 105 206"]
     stream.motion(7, 8)
     until(lambda: "movecursor 107 208" in fixture.hypr.dispatches(), "drag")
     stream.button(1, False)
@@ -412,11 +412,11 @@ def focus_loss_releases_held_input(fixture):
     fixture.hypr.active = "0x999"
     released(fixture)
     # Keys are dropped while unfocused, and motion no longer moves the pointer.
-    keys, moves = len(fixture.wayland.keys()), len(fixture.hypr.dispatches())
+    keys, moves = len(fixture.wayland.keys()), acted(fixture)
     stream.key(B, True)
     stream.motion(1, 1)
-    time.sleep(0.15)
-    assert len(fixture.wayland.keys()) == keys and len(fixture.hypr.dispatches()) == moves
+    settled(fixture, stream)
+    assert len(fixture.wayland.keys()) == keys and acted(fixture) == moves
 
 
 @test
@@ -575,11 +575,12 @@ def slow_consumers_get_the_newest_frame(fixture):
     hello = stream.process.stdout.read(36)
     stream.generation = struct.unpack_from("<Q", hello, 16)[0]
     stream.handshake(CAPTURE)
-    time.sleep(0.4)
+    copies = lambda: len(fixture.wayland.requests(name="copy"))
+    until(lambda: copies() >= 3, "queued frames")
     fixture.hypr.emit("windowtitle>>12345678,newest")
-    captures = len(fixture.wayland.requests(name="capture_toplevel"))
-    time.sleep(0.4)
-    assert len(fixture.wayland.requests(name="capture_toplevel")) > captures, "capture stalled"
+    # Captures go on, and the newer ones carry the title.
+    seen = copies()
+    until(lambda: copies() >= seen + 3, "captures while the consumer is stalled")
     stream.start_reading()
     titles = []
     deadline = time.monotonic() + 5
@@ -598,7 +599,7 @@ def destroy_to_a_stalled_consumer_times_out(fixture):
     hello = stream.process.stdout.read(36)
     stream.generation = struct.unpack_from("<Q", hello, 16)[0]
     stream.handshake(CAPTURE)
-    time.sleep(0.3)
+    until(lambda: len(fixture.wayland.requests(name="copy")) >= 3, "queued frames")
     fixture.hypr.emit("closewindow>>12345678")
     started = time.monotonic()
     status, err = stream.wait(timeout=8)
@@ -628,6 +629,11 @@ def settled(fixture, stream):
     size = next(MARKERS)
     stream.resize(size, size)
     until(lambda: any(f"exact {size} {size}," in d for d in fixture.hypr.dispatches()), "the agent to catch up")
+
+
+def acted(fixture):
+    """The dispatches, without the markers `settled` leaves."""
+    return [d for d in fixture.hypr.dispatches() if not re.search(r"exact (\d+) \1,", d)]
 
 
 def axes(fixture):
@@ -825,14 +831,16 @@ def pause_discards_queued_frames(fixture):
     # Frames far larger than a pipe buffer.
     fixture.wayland.width, fixture.wayland.height = 512, 384
     fixture.hypr.clients = [client(size=[512, 384])]
-    stream = fixture.stream(read=False)
+    stream = fixture.stream(allow_input=True, read=False)
     hello = stream.process.stdout.read(36)
     stream.generation = struct.unpack_from("<Q", hello, 16)[0]
-    stream.handshake(CAPTURE)
+    stream.handshake(CAPTURE | CAN_INPUT)
     # One frame is part written and another waits behind it.
     until(lambda: len(fixture.wayland.requests(name="copy")) >= 3, "queued frames")
+    released = len(fixture.wayland.modifiers())
     stream.pause()
-    time.sleep(0.2)
+    stream.release_all()  # the second release shows that Pause has been handled
+    until(lambda: len(fixture.wayland.modifiers()) >= released + 2, "the pause")
     stream.start_reading()
     assert stream.expect(WINDOW) and stream.next()[0] == FRAME
     try:
