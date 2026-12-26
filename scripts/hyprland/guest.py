@@ -507,9 +507,12 @@ def delivered(agent, log, point):
 def reaches_under_a_bar_that_fullscreen_hides(windows):
     window, log = windows.viewer()
     address = window["address"]
-    fullscreen = f"hl.dsp.window.fullscreen({{mode = 'fullscreen', action = '{{}}', window = 'address:{address}'}})"
+
+    def fullscreen(action):
+        dispatch(f"hl.dsp.window.fullscreen({{mode = 'fullscreen', action = '{action}', window = 'address:{address}'}})")
+
     with Bar() as bar:
-        dispatch(fullscreen.format("set"))
+        fullscreen("set")
         until(lambda: find(address)["size"] == [1280, 720], "fullscreen")
         until(lambda: [a["alpha"] for a in layers()] == [0], f"the bar to be hidden: {layers()}")
         window = steady(address)
@@ -523,7 +526,7 @@ def reaches_under_a_bar_that_fullscreen_hides(windows):
         focus(window)
         dropped(agent, log, [bar.area["x"] + bar.area["w"] // 2, bar.area["y"] + bar.area["h"] // 2], (600, 400))
     agent.stop()
-    dispatch(fullscreen.format("unset"))
+    fullscreen("unset")
 
 
 @check
