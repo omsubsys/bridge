@@ -1151,8 +1151,11 @@ def a_locked_pointer_still_clicks_and_scrolls_its_window(fixture):
     scroll(stream)
     click(stream)
     settled(fixture, stream)
-    assert axes(fixture) == [-15.0] and len(fixture.wayland.buttons()) == 2, (
-        axes(fixture), fixture.wayland.buttons(), fixture.hypr.dispatches())
+    found = axes(fixture), fixture.wayland.buttons(), fixture.hypr.dispatches()
+    if found[:2] != ([-15.0], fixture.wayland.buttons()) or len(found[1]) != 2:
+        stream.process.kill()
+        stream.process.wait()
+        raise AssertionError((found, stream.stderr_now(), fixture.hypr.log[-8:]))
 
 
 @test
