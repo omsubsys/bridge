@@ -4,11 +4,13 @@
 Usage: e2e.py AGENT [NAME-SUBSTRING...]
 """
 
+import faulthandler
 import itertools
 import json
 import os
 import queue
 import re
+import select
 import shutil
 import signal
 import struct
@@ -870,7 +872,7 @@ def signals_ignored_at_startup_stay_ignored(fixture):
     for number in ignored:
         with Fixture(fixture.agent) as other:
             # The child inherits the disposition, as under nohup.
-            stream = other.stream(before=lambda: signal.signal(number, signal.SIG_IGN))
+            stream = other.stream(ignoring=number)
             stream.expect(FRAME)
             stream.signal(number)
             for _ in range(5):
@@ -995,7 +997,8 @@ def input_where_the_pointer_is_takes_one_request(fixture):
         start = len(fixture.hypr.log)
         send(stream)
         until(done, send.__name__)
-        asked = fixture.hypr.log[start:]
+        # A held button adds the loop's own focus check.
+        asked = [r for r in fixture.hypr.log[start:] if r != "j/activewindow"]
         assert len(asked) == 1 and asked[0].startswith("[[BATCH]]"), asked
     assert acted(fixture) == ["movecursor 105 206"]
 
@@ -1215,7 +1218,7 @@ def standard_streams_are_left_blocking(fixture):
         env={"XDG_RUNTIME_DIR": fixture.runtime}, stdin=stdin, stdout=stdout,
     )
     try:
-        assert os.read(theirs, 32)
+        assert select.select([theirs], [], [], 5)[0] and os.read(theirs, 32), "no greeting"
         assert not os.get_blocking(stdin) and not os.get_blocking(stdout)
         process.send_signal(signal.SIGTERM)
         process.wait(5)
@@ -1236,14 +1239,34 @@ def a_closed_window_releases_held_input(fixture):
     stream.expect(DESTROY)
 
 
+# The whole run takes well under this. A test stuck writing to an agent that has
+# stopped reading would otherwise never return.
+LIMIT = 180
+RUNNING = {}  # test name -> fixture
+
+
 def run_one(agent, function):
     started = time.monotonic()
     try:
         with Fixture(agent) as fixture:
-            function(fixture)
+            RUNNING[function.__name__] = fixture
+            try:
+                function(fixture)
+            finally:
+                RUNNING.pop(function.__name__)
         return function.__name__, None, time.monotonic() - started
     except Exception:
         return function.__name__, traceback.format_exc(), time.monotonic() - started
+
+
+def give_up():
+    """Say what is stuck, kill the agents it is stuck on and fail."""
+    print(f"FAIL: still running after {LIMIT}s: {', '.join(RUNNING) or 'no test'}", flush=True)
+    faulthandler.dump_traceback(all_threads=True)
+    for fixture in list(RUNNING.values()):
+        for stream in fixture.processes:
+            stream.process.kill()
+    os._exit(2)
 
 
 def main():
@@ -1253,12 +1276,16 @@ def main():
     assert chosen, "no test matches"
     failures = 0
     started = time.monotonic()
+    watchdog = threading.Timer(LIMIT, give_up)
+    watchdog.daemon = True
+    watchdog.start()
     with ThreadPoolExecutor(3) as pool:
         for name, error, seconds in pool.map(lambda t: run_one(agent, t), chosen):
             print(f"{'FAIL' if error else 'ok  '} {name} ({seconds:.1f}s)", flush=True)
             if error:
                 failures += 1
                 print(error, flush=True)
+    watchdog.cancel()
     print(f"{len(chosen) - failures} passed, {failures} failed in {time.monotonic() - started:.1f}s")
     sys.exit(1 if failures else 0)
 

@@ -114,12 +114,16 @@ axis events). Coordinates outside the frame are rejected.
 
 A scroll moves the pointer to its last position in the window without focusing
 it. A scroll or button press is dropped if something else would receive it
-there: another window, a panel or popup, or a workspace that is not shown. With
-`input:follow_mouse = 0` a scroll also needs the window focused. Hyprland has no
-query for what is under the pointer, so the agent works it out from the window,
-monitor and layer lists. It cannot see a layer surface that fills its monitor,
-such as a launcher's backdrop, or another window's menu that reaches over this
-one.
+there: another window or its group bar, a panel or popup, a workspace that is
+not shown, or the screen's edge for a window partly off it. A panel that
+Hyprland hides under a fullscreen window takes nothing. With
+`input:follow_mouse = 0` a scroll also needs the window focused. Wheel steps that
+queue up are checked once and sent together. Hyprland has no query for what is
+under the pointer, so the agent works it out from the window, monitor and layer
+lists. Those do not say which surfaces let the pointer through, so a
+click-through overlay smaller than its monitor still counts as cover, and a
+layer surface that fills its monitor, such as a launcher's backdrop, is not
+seen; nor is another window's menu that reaches over this one.
 
 Keyboard input accepts level-zero keysyms with explicit modifier key presses,
 matching `x11-bridge`. Keys are translated through the embedded US `pc105`

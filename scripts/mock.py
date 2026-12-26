@@ -362,6 +362,7 @@ class Hyprland:
                 stream, _ = server.accept()
             except OSError:
                 return
+            stream.settimeout(10)  # an agent that stops reading must not hang a test
             self._listeners.append(stream)
 
     def _serve(self, server):
@@ -512,11 +513,11 @@ class Fixture:
         assert status == 0, (status, err)
         return packets(out)
 
-    def stream(self, allow_input=False, window=ADDRESS, display="wayland-test", handshake=True, read=True, before=None):
+    def stream(self, allow_input=False, window=ADDRESS, display="wayland-test", handshake=True, read=True, ignoring=None):
         args = ["--wayland-display", display, "--instance", "test", "--window", window]
         if allow_input:
             args.append("--allow-input")
-        stream = Stream(self, args, read, before)
+        stream = Stream(self, args, read, ignoring)
         self.processes.append(stream)
         if read:
             stream.hello()
@@ -526,9 +527,14 @@ class Fixture:
 
 
 class Stream:
-    def __init__(self, fixture, args, read, before=None):
+    def __init__(self, fixture, args, read, ignoring=None):
+        command = [fixture.agent, *args]
+        if ignoring is not None:
+            # The shell ignores the signal for the agent. A preexec_fn would run
+            # in a fork of this threaded process, which can deadlock.
+            command = ["/bin/sh", "-c", f'trap "" {int(ignoring)}; exec "$@"', "sh", *command]
         self.process = subprocess.Popen(
-            [fixture.agent, *args], env={"XDG_RUNTIME_DIR": fixture.runtime}, preexec_fn=before,
+            command, env={"XDG_RUNTIME_DIR": fixture.runtime},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         self.raw = bytearray()

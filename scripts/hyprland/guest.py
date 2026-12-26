@@ -4,10 +4,12 @@
 Usage: guest.py AGENT
 """
 
+import faulthandler
 import json
 import os
 import re
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -435,6 +437,164 @@ def never_scrolls_what_a_launcher_covers(windows):
         launcher.kill()
 
 
+# What the agent asks Hyprland before input, as one request.
+SCENE = (
+    "[[BATCH]]j/activewindow;j/clients;j/monitors;j/layers;j/cursorpos;j/getoption input:follow_mouse;"
+    "j/getoption group:groupbar:height;j/getoption group:groupbar:indicator_height;"
+    "j/getoption group:groupbar:indicator_gap;j/getoption group:groupbar:gaps_out;j/getoption group:groupbar:stacked"
+)
+
+
+def reply_time(request):
+    """Seconds Hyprland takes to answer one request on its socket."""
+    started = time.monotonic()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(5)
+        connection.connect(f"{RUNTIME}/hypr/{INSTANCE}/.socket.sock")
+        connection.sendall(request.encode())
+        connection.shutdown(socket.SHUT_WR)
+        while connection.recv(65536):
+            pass
+    return time.monotonic() - started
+
+
+def layers():
+    """The top layer surfaces."""
+    return [a for o in json.loads(hyprctl("-j", "layers")).values() for a in o["levels"]["2"]]
+
+
+class Bar:
+    """A top layer surface along the top of the screen."""
+
+    def __enter__(self):
+        self.process = subprocess.Popen(
+            ["fuzzel", "--dmenu", "--layer=top", "--anchor=top", "--lines=0", "--keyboard-focus=on-demand",
+             "--no-exit-on-keyboard-focus-loss"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.process.stdin.close()
+        self.area = until(layers, "the bar")[0]
+        return self
+
+    def __exit__(self, *_):
+        self.process.kill()
+        self.process.wait()
+        until(lambda: not layers(), "the bar to close")
+
+
+def dropped(agent, log, point, clear):
+    """Scroll and click at a point of the window, expecting nothing."""
+    agent.settle(*clear)
+    before = received(log)
+    agent.motion(*point)
+    agent.scroll()
+    agent.click()
+    agent.settle(*clear)
+    assert received(log) == before, (point, before, received(log), layers(), clients())
+
+
+def delivered(agent, log, point):
+    """Scroll and click at a point of the window, expecting both."""
+    before = received(log)
+    agent.motion(*point)
+    agent.scroll()
+    agent.click()
+    until(lambda: received(log)[0] >= before[0] + 2 and received(log)[1] >= before[1] + 2
+          or agent.process.poll() is not None, f"input at {point}: {before} to {received(log)}")
+    alive(agent)
+
+
+@check
+def reaches_under_a_bar_that_fullscreen_hides(windows):
+    window, log = windows.viewer()
+    address = window["address"]
+    fullscreen = f"hl.dsp.window.fullscreen({{mode = 'fullscreen', action = '{{}}', window = 'address:{address}'}})"
+    with Bar() as bar:
+        dispatch(fullscreen.format("set"))
+        until(lambda: find(address)["size"] == [1280, 720], "fullscreen")
+        until(lambda: [a["alpha"] for a in layers()] == [0], f"the bar to be hidden: {layers()}")
+        window = steady(address)
+        focus(window)
+        agent = Agent(window).ready()
+        point = [bar.area["x"] + bar.area["w"] // 2, bar.area["y"] + bar.area["h"] // 2]
+        delivered(agent, log, point)
+    # One that appears afterwards is shown over the window, and takes its input.
+    with Bar() as bar:
+        until(lambda: [a["alpha"] for a in layers()] == [1], f"the new bar to be shown: {layers()}")
+        focus(window)
+        dropped(agent, log, [bar.area["x"] + bar.area["w"] // 2, bar.area["y"] + bar.area["h"] // 2], (600, 400))
+    agent.stop()
+    dispatch(fullscreen.format("unset"))
+
+
+@check
+def ranks_a_pinned_window_over_a_special_workspace(windows):
+    under, under_log = windows.viewer("/tmp/under.log")
+    pinned, pinned_log = windows.viewer("/tmp/pinned.log")
+    pinned = float_at(pinned, 100, 100, 300, 250)
+    dispatch(f"hl.dsp.window.pin({{window = 'address:{pinned['address']}'}})")
+    until(lambda: find(pinned["address"])["pinned"], "the pin")
+    dispatch(f"hl.dsp.window.move({{window = 'address:{under['address']}', workspace = 'special:s', follow = false}})")
+    dispatch("hl.dsp.workspace.toggle_special('s')")
+    try:
+        under = steady(under["address"])
+        assert under["workspace"]["name"] == "special:s", under
+        focus(under)
+        agent = Agent(under).ready()
+        left, top = under["at"]
+        covered = [200 - left, 200 - top]
+        clear = (600 - left, 400 - top)
+        dropped(agent, under_log, covered, clear)
+        assert received(pinned_log) == (0, 0), pinned_log()[-1500:]
+        delivered(agent, under_log, list(clear))
+        agent.stop()
+        focus(pinned)
+        agent = Agent(steady(pinned["address"])).ready()
+        delivered(agent, pinned_log, [100, 100])
+        agent.stop()
+    finally:
+        dispatch("hl.dsp.workspace.toggle_special('s')")
+
+
+@check
+def keeps_up_with_a_trackpad(windows):
+    window, log = windows.viewer()
+    focus(window)
+    agent = Agent(window).ready()
+    agent.motion(300, 300)
+    agent.settle(300, 300)
+    for name, request in (("j/clients", "j/clients"), ("the input check", SCENE)):
+        took = sorted(reply_time(request) * 1000 for _ in range(200))
+        print(f"  Hyprland answers {name} in {took[100]:.3f} ms (median), {took[190]:.3f} ms (95th), {took[-1]:.3f} ms (most)")
+
+    once = []
+    for _ in range(10):
+        before, started = received(log)[1], time.monotonic()
+        agent.button(4, True)
+        until(lambda: received(log)[1] > before, "one scroll")
+        once.append((time.monotonic() - started) * 1000)
+    print(f"  one scroll reaches the window in {sorted(once)[5]:.1f} ms (median)")
+
+    steps, rate = 450, 150
+    before, frames = received(log)[1], agent.kinds.count(FRAME)
+    started = time.monotonic()
+    for i in range(steps):
+        agent.button(4 + (i // 20) % 2, True)
+        time.sleep(max(0, started + (i + 1) / rate - time.monotonic()))
+    sent = time.monotonic()
+    arrived = received(log)[1] - before
+    frames = agent.kinds.count(FRAME) - frames
+    agent.tap(0x62)
+    until(lambda: keys(log(), 1) or agent.process.poll() is not None, "the key", 10)
+    key = (time.monotonic() - sent) * 1000
+    until(lambda: received(log)[1] >= before + steps or agent.process.poll() is not None, "every scroll", 10)
+    last = (time.monotonic() - sent) * 1000
+    alive(agent)
+    print(f"  {steps} scrolls in {sent - started:.2f} s: {arrived} had arrived by the end, the last {last:.0f} ms after; "
+          f"a key press then took {key:.0f} ms; {frames / (sent - started):.0f} frames a second")
+    assert last < 500 and key < 500 and frames / (sent - started) > 10, (last, key, frames)
+    agent.stop()
+
+
 @check
 def releases_held_input_on_eof_and_sigterm(windows):
     window, log = windows.viewer()
@@ -523,6 +683,7 @@ def maps_frame_pixels_on_a_scaled_monitor(windows):
 
 
 def main():
+    faulthandler.dump_traceback_later(600, exit=True)
     failures = 0
     print(hyprctl("version").splitlines()[0])
     for function in CHECKS:
