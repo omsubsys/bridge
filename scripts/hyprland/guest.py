@@ -396,6 +396,46 @@ def never_scrolls_what_replaced_a_hidden_window(windows):
 
 
 @check
+def never_scrolls_what_a_launcher_covers(windows):
+    window, log = windows.viewer()
+    other, _ = windows.terminal()
+    window = steady(window["address"])
+    agent = Agent(window).ready()
+    launcher = subprocess.Popen(
+        ["fuzzel", "--dmenu", "--layer=top", "--keyboard-focus=on-demand", "--no-exit-on-keyboard-focus-loss"],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        launcher.stdin.write(b"one\ntwo\n")
+        launcher.stdin.close()
+        layers = until(lambda: [a for o in json.loads(hyprctl("-j", "layers")).values()
+                                for a in o["levels"]["2"]], "the launcher")
+        area = layers[0]
+        # A point of the window that the launcher is over.
+        (left, top), (width, height) = window["at"], window["size"]
+        first = max(left, area["x"]), max(top, area["y"])
+        last = min(left + width, area["x"] + area["w"]), min(top + height, area["y"] + area["h"])
+        assert first[0] < last[0] and first[1] < last[1], (area, window["at"], window["size"])
+        point = [(first[0] + last[0]) // 2, (first[1] + last[1]) // 2]
+        focus(other)
+        agent.motion(point[0] - left, point[1] - top)
+        before = cursor(), received(log())
+        agent.scroll()
+        time.sleep(0.5)  # nothing observable happens on success
+        assert (cursor(), received(log())) == before and before[0] != point, (before, cursor(), area)
+        launcher.kill()
+        launcher.wait()
+        until(lambda: not [a for o in json.loads(hyprctl("-j", "layers")).values() for a in o["levels"]["2"]],
+              "the launcher to close")
+        agent.scroll()
+        until(lambda: received(log())[1] >= before[1][1] + 2, "the scroll to arrive")
+        assert cursor() == point and active() == other["address"], (cursor(), point)
+        alive(agent)
+        agent.stop()
+    finally:
+        launcher.kill()
+
+
+@check
 def releases_held_input_on_eof_and_sigterm(windows):
     window, log = windows.viewer()
     for end in ("eof", "sigterm"):

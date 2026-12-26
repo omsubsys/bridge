@@ -155,7 +155,8 @@ stops reading.
 `sh scripts/test-hyprland.sh` (x86-64, needs `sudo modprobe vkms`) runs
 `scripts/hyprland/guest.py` against Hyprland 0.57.2 in a container with software
 rendering and real client windows: captured pixels, typed text, keysyms,
-clicks, scrolling, covered and hidden windows, release on EOF and `SIGTERM`,
+clicks, scrolling, windows covered by another window, a launcher or a
+hidden workspace, release on EOF and `SIGTERM`,
 resize, title and close, and whole and fractional monitor scales.
 
 Not yet covered: a physical Omarchy desktop, with GPU capture formats, its
