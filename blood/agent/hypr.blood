@@ -18,7 +18,24 @@ pub struct Client {
     pub title: str
     /// The monitor's id, or -1 when the list does not say.
     pub monitor: i64
+    pub floating: bool
+    pub pinned: bool
+    pub accepts_input: bool
+    /// 0, or the fullscreen mode: maximized or covering the whole monitor.
+    pub fullscreen: i64
+    pub over_fullscreen: bool
+    /// The workspace's name, or empty when the list does not say.
+    pub workspace: str
+    /// How many windows are in its group, or 0.
+    pub grouped: i64
+    /// The height of its group bar, or 0.
+    pub bar: i64
+    /// How far outside it a press resizes it, or 0.
+    pub grab: i64
 }
+
+/// The group bar's height with Hyprland's default settings.
+const GROUP_BAR: i64 = 21
 
 priv fn hex_value(text: str) -> Option<u64> {
     let bytes = std.bytes.of_str(text)
@@ -119,7 +136,10 @@ priv fn pair(v: std.json.Value) -> (i64, i64) fails { sys.Failed } {
 
 priv fn client(v: std.json.Value) -> Client fails { sys.Failed } {
     let .Object { keys, values } = v else { fail malformed_list() }
-    let c = Client { address: "", mapped: false, hidden: false, x: 0, y: 0, width: 0, height: 0, title: "", monitor: -1 }
+    let c = Client {
+        address: "", mapped: false, hidden: false, x: 0, y: 0, width: 0, height: 0, title: "", monitor: -1
+        floating: false, pinned: false, accepts_input: true, fullscreen: 0, over_fullscreen: false, workspace: "", grouped: 0, bar: 0, grab: 0
+    }
     // Each known field may appear once; other fields are ignored.
     let seen: u32 = 0
     for i in 0..keys.len() {
@@ -131,6 +151,13 @@ priv fn client(v: std.json.Value) -> Client fails { sys.Failed } {
             "size" => 16
             "title" => 32
             "monitor" => 64
+            "floating" => 128
+            "pinned" => 256
+            "acceptsInput" => 512
+            "fullscreen" => 1024
+            "allowedOverFullscreen" => 2048
+            "workspace" => 4096
+            "grouped" => 8192
             _ => 0
         }
         if bit == 0 { continue }
@@ -152,8 +179,24 @@ priv fn client(v: std.json.Value) -> Client fails { sys.Failed } {
             c.height = height
         } else if bit == 32 {
             c.title = text_value(values[i])?
-        } else {
+        } else if bit == 64 {
             c.monitor = integer(values[i])?
+        } else if bit == 128 {
+            c.floating = flag(values[i])?
+        } else if bit == 256 {
+            c.pinned = flag(values[i])?
+        } else if bit == 512 {
+            c.accepts_input = flag(values[i])?
+        } else if bit == 1024 {
+            // Older Hyprland says true or false.
+            c.fullscreen = if values[i] is .Bool { .. } { if flag(values[i])? { 2 } else { 0 } } else { integer(values[i])? }
+        } else if bit == 2048 {
+            c.over_fullscreen = flag(values[i])?
+        } else if bit == 4096 {
+            c.workspace = member_text(values[i], "name")
+        } else if values[i] is .List { items } {
+            c.grouped = items.len().to_i64()
+            if c.grouped > 0i64 { c.bar = GROUP_BAR }
         }
     }
     if (seen & 1) == 0 { fail malformed_list() }
@@ -225,7 +268,9 @@ priv fn exchange(fd: i32, command: str) -> std.bytes.Bytes needs { sys.Shim, std
         await_ready(fd, sys.POLLOUT)?
         let n = sys.Shim.wb_send(fd, bytes.view_of()[sent..], -1)
         if n < 0i64 {
-            fail sys.os_error((0i64 - n).to_i32())
+            let code = (0i64 - n).to_i32()
+            if sys.would_block(code) { continue }
+            fail sys.os_error(code)
         }
         sent += n.to_u64()
     }
@@ -264,9 +309,9 @@ pub fn Hyprland.clients(h: Hyprland) -> Vec<Client> needs { sys.Shim, std.os.Lib
     parse_clients(response.view_of())?
 }
 
-/// The client with this window identity. Two clients sharing it is an error.
-pub fn Hyprland.window(h: Hyprland, id: u32) -> Option<Client> needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
-    let clients = h.clients()?
+/// Where the client with this window identity is in `clients`. Two clients
+/// sharing it is an error.
+pub fn index_of(clients: Vec<Client>, id: u32) -> Option<u64> fails { sys.Failed } {
     let found: Option<u64> = .None
     for i in 0..clients.len() {
         if clients[i].number() is .Some(address) && (address & 0xffffffff) == id.to_u64() {
@@ -276,10 +321,143 @@ pub fn Hyprland.window(h: Hyprland, id: u32) -> Option<Client> needs { sys.Shim,
             found = .Some(i)
         }
     }
-    let .Some(index) = found else { return .None }
+    found
+}
+
+pub fn Hyprland.window(h: Hyprland, id: u32) -> Option<Client> needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let clients = h.clients()?
+    let .Some(index) = index_of(clients, id)? else { return .None }
     try { Option.Some(std.Vec.take(mut clients, index)?) } catch {
         std.NotFound { .. } => .None
     }
+}
+
+/// What is asked for together, so that one reply describes one moment.
+const SCENE: str = "[[BATCH]]j/activewindow;j/clients;j/monitors;j/layers;j/cursorpos;j/getoption input:follow_mouse;j/getoption group:groupbar:height;j/getoption group:groupbar:indicator_height;j/getoption group:groupbar:indicator_gap;j/getoption group:groupbar:gaps_out;j/getoption group:groupbar:stacked;j/getoption general:resize_on_border;j/getoption general:border_size;j/getoption general:extend_border_grab_area"
+
+/// Everything that decides where the pointer's input goes.
+pub struct Scene {
+    pub clients: Vec<Client>
+    pub monitors: Vec<Monitor>
+    pub layers: Vec<Area>
+    pub active: Option<u64>
+    /// Whether Hyprland moves pointer focus to an unfocused window under the
+    /// pointer. With `input:follow_mouse` 0 it stays where it was.
+    pub follows: bool
+    /// The pointer's desktop position, if Hyprland told.
+    pub pointer: Option<(i64, i64)>
+}
+
+/// Where each of the JSON objects and arrays in a batch reply is. Anything else,
+/// such as an error, runs to the next blank lines.
+pub fn split_batch(reply: [u8]) -> Vec<(u64, u64)> {
+    let parts = Vec.new<(u64, u64)>()
+    let at: u64 = 0
+    let length = reply.len()
+    while true {
+        while at < length && (reply[at] == ' ' || reply[at] == '\n' || reply[at] == '\r' || reply[at] == '\t') { at += 1 }
+        if at >= length { break }
+        let start = at
+        if reply[at] == '{' || reply[at] == '[' {
+            let depth: u64 = 0
+            let quoted = false
+            while at < length {
+                let b = reply[at]
+                at += 1
+                if quoted {
+                    if b == '\\' { at += 1 } else if b == '"' { quoted = false }
+                } else if b == '"' {
+                    quoted = true
+                } else if b == '{' || b == '[' {
+                    depth += 1
+                } else if b == '}' || b == ']' {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+            }
+        } else {
+            while at < length && !(at + 2 < length && reply[at] == '\n' && reply[at + 1] == '\n' && reply[at + 2] == '\n') { at += 1 }
+        }
+        parts.push((start, std.num.min(at, length)))
+    }
+    move parts
+}
+
+/// A `j/getoption` reply's integer or boolean value.
+priv fn option_value(reply: [u8], otherwise: i64) -> i64 {
+    let value = std.json.decode_value_bytes(reply, 128) catch {
+        std.json.Bad { .. } => return otherwise
+    }
+    let .Object { keys, values } = value else { return otherwise }
+    for i in 0..keys.len() {
+        if keys[i] == "bool" && values[i] is .Bool { value: on } { return if on { 1 } else { 0 } }
+        if keys[i] == "int" && values[i] is .Number { value: number } {
+            return std.num.parse_i64(number.text) catch {
+                std.Malformed { .. } | std.Overflow { .. } => otherwise
+            }
+        }
+    }
+    otherwise
+}
+
+priv fn parse_pointer(reply: [u8]) -> Option<(i64, i64)> {
+    let value = std.json.decode_value_bytes(reply, 128) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let x = std.num.parse_i64(member_text(value, "x")) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    let y = std.num.parse_i64(member_text(value, "y")) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some((x, y))
+}
+
+pub fn parse_scene(reply: [u8]) -> Scene fails { sys.Failed } {
+    let parts = split_batch(reply)
+    if parts.len() != 14 {
+        fail sys.Failed { reason: "malformed Hyprland batch reply" }
+    }
+    let (active_at, active_end) = parts[0]
+    let (clients_at, clients_end) = parts[1]
+    let (monitors_at, monitors_end) = parts[2]
+    let (layers_at, layers_end) = parts[3]
+    let (pointer_at, pointer_end) = parts[4]
+    let settings = Vec.new<i64>()
+    // The defaults of follow_mouse and of the group bar's settings. A border
+    // setting that cannot be read is taken to be the widest usual one.
+    let defaults = [1i64, 14, 3, 0, 2, 0, 1, 2, 15]
+    for i in 0..9u64 {
+        let (start, end) = parts[5 + i]
+        settings.push(option_value(reply[start..end], defaults[i]))
+    }
+    let clients = parse_clients(reply[clients_at..clients_end])?
+    let bar = settings[2] + settings[3] + 2 * settings[4] + settings[1]
+    // With resize_on_border, a press this far outside a window resizes it.
+    let reach = settings[7] + settings[8]
+    let grab: i64 = if settings[6] != 0i64 && reach > 0i64 && reach < 1000i64 { reach } else { 0 }
+    for i in 0..clients.len() {
+        clients[i].grab = grab
+        if clients[i].grouped > 0i64 && bar >= 0i64 && bar < 1000i64 {
+            let rows: i64 = if settings[5] != 0i64 { std.num.min(clients[i].grouped, 100) } else { 1 }
+            clients[i].bar = bar * rows
+        }
+    }
+    let monitors = parse_monitors(reply[monitors_at..monitors_end])
+    let layers = parse_layers(reply[layers_at..layers_end], monitors, clients)
+    Scene {
+        active: parse_active(reply[active_at..active_end])?
+        follows: settings[0] != 0i64
+        pointer: parse_pointer(reply[pointer_at..pointer_end])
+        clients: move clients
+        monitors: move monitors
+        layers: move layers
+    }
+}
+
+pub fn Hyprland.scene(h: Hyprland) -> Scene needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let response = h.request(SCENE)?
+    parse_scene(response.view_of())?
 }
 
 pub fn Hyprland.active_address(h: Hyprland) -> Option<u64> needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
@@ -377,15 +555,17 @@ pub fn parse_scale_percent(response: [u8], monitor: i64) -> u64 {
     100
 }
 
-/// A frame coordinate in the window's logical pixels. Hyprland rounds the scale
-/// it reports to two places, which can put the last column of a frame just
-/// outside the window, so a pixel the frame may really have is clamped.
-pub fn logical(pixel: u32, percent: u64, size: u64) -> u64 {
-    let value = pixel.to_u64() * 100 / percent
-    if value >= size && pixel.to_u64() < size * (2 * percent + 1) / 200 {
-        return size - 1
-    }
-    value
+/// Where pixel `pixel` of a frame `frame` wide falls in a window `size`
+/// logical pixels wide.
+pub fn logical(pixel: u32, size: u64, frame: u32) -> u64 {
+    pixel.to_u64() * size / frame.to_u64()
+}
+
+/// A frame size in the logical pixels Hyprland takes, at a monitor scale given
+/// in percent. Scales are multiples of 1/120, which Hyprland reports rounded.
+pub fn unscaled(pixels: u32, percent: u64) -> u64 {
+    let steps = (percent * 6 + 2) / 5
+    (pixels.to_u64() * 120 + steps / 2) / steps
 }
 
 pub enum Event {

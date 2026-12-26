@@ -31,27 +31,46 @@ pub fn packed_size(l: Layout) -> u64 fails { sys.Failed } {
     size
 }
 
-/// Convert wl_shm ARGB8888 or XRGB8888 rows to packed opaque RGBA8.
-pub fn convert(l: Layout, y_invert: bool, data: [u8]) -> Vec<u8> fails { sys.Failed } {
+/// Append the wl_shm ARGB8888 or XRGB8888 image in the file `memory` to `out`
+/// as packed opaque RGBA8. The pixels are read straight into `out`.
+pub fn read(l: Layout, y_invert: bool, memory: i32, mut out: std.bytes.Bytes) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
     let size = packed_size(l)?
     let stride = l.stride.to_u64()
     let height = l.height.to_u64()
     let row_bytes = l.width.to_u64() * 4
-    if stride * height > data.len() {
-        fail sys.Failed { reason: "frame buffer is truncated" }
-    }
-    let rgba = Vec.filled<u8>(size, 0)
-    for row in 0..height {
+    let start = out.len()
+    out.reserve(size)
+    // Rows that are packed and the right way up come in one read.
+    let rows: u64 = if stride == row_bytes && !y_invert { 1 } else { height }
+    let count = size / rows
+    for row in 0..rows {
         let source_row = if y_invert { height - 1 - row } else { row }
-        let source = data[source_row * stride..source_row * stride + row_bytes]
-        let at = row * row_bytes
-        let column: u64 = 0
-        while column < row_bytes {
-            // Little-endian compositor pixels are B, G, R, unused or alpha.
-            let pixel = source.load_u32_le(column)
-            rgba.put_u32_le(at + column, ((pixel >> 16) & 0xff) | (pixel & 0xff00) | ((pixel & 0xff) << 16) | 0xff000000)
-            column += 4
+        let got = try { out.read_at(memory, source_row * stride, count)? } catch {
+            std.os.Errno { code } => fail sys.os_error(code)
+        }
+        if got != count {
+            fail sys.Failed { reason: "frame buffer is truncated" }
         }
     }
-    move rgba
+    swap_red_and_blue(mut out.slice_mut(start, start + size))
+}
+
+/// Turn little-endian compositor pixels, B, G, R and unused or alpha, into RGBA
+/// with full alpha.
+priv fn swap_red_and_blue(mut pixels: [u8]) {
+    let order = std.simd.u8x16.from_array([2u8, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15])
+    let alpha = std.simd.u8x16.from_array([0u8, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    let at: u64 = 0
+    while at + 16 <= pixels.len() {
+        let four = std.simd.u8x16.load(pixels, at)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(four, order) | alpha, mut pixels, at)
+        at += 16
+    }
+    while at + 4 <= pixels.len() {
+        let blue = pixels[at]
+        pixels[at] = pixels[at + 2]
+        pixels[at + 2] = blue
+        pixels[at + 3] = 255
+        at += 4
+    }
 }

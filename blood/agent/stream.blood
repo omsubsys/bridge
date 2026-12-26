@@ -5,6 +5,10 @@ namespace stream
 
 const FRAME_NS: u64 = 33000000
 const TICK_MS: i32 = 5
+/// Consumer packets read in one turn, and how long acting on them may take, so
+/// that frames and signals keep their turn.
+const MAX_PACKETS: u32 = 1024
+const INPUT_NS: u64 = 10000000
 const STDIN: i32 = 0
 const STDOUT: i32 = 1
 const F_GETFL: i32 = 3
@@ -21,6 +25,10 @@ priv struct Stream {
     consumer: transport.Consumer
     out: transport.Outbox
     inbox: std.bytes.Bytes
+    /// Wheel steps received and not yet sent on, buttons 4 and 5.
+    wheel: Vec<u8>
+    /// Whole packets are waiting in `inbox`.
+    backlog: bool
     eof: bool
     address: u64
     window: u32
@@ -48,7 +56,7 @@ priv fn Stream.release(mut s: Stream) needs { std.sys.Clock } {
 }
 
 /// Release held input and send it, ignoring a compositor that has gone.
-priv fn Stream.abandon_input(mut s: Stream) needs { sys.Shim, std.sys.Clock } {
+priv fn Stream.abandon_input(mut s: Stream) needs { sys.Shim, std.os.Libc, std.sys.Clock } {
     s.release()
     let _ = try s.wayland.flush()
 }
@@ -76,7 +84,11 @@ priv fn Stream.publish(mut s: Stream, move message: protocol.Message) fails { sy
 priv fn Stream.perform(mut s: Stream, command: transport.Command) -> bool needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     match command {
         .Nothing => ()
-        .Release => return true
+        .Release => {
+            // Only Pause asks for a release here.
+            s.out.discard_frames()
+            return true
+        }
         .Resize { width, height } => s.resize(width, height)?
         .Inject(event) => if s.allow_input {
             try { s.input.apply(mut s.hyprland, mut s.wayland, event)? } catch {
@@ -90,6 +102,19 @@ priv fn Stream.perform(mut s: Stream, command: transport.Command) -> bool needs 
     false
 }
 
+/// Send on the wheel steps gathered so far, after one look at what they reach.
+priv fn Stream.scroll(mut s: Stream) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    if s.wheel.is_empty() { return }
+    // Only a consumer offered input can have sent any.
+    let wheel = std.mem.replace(mut s.wheel, Vec.new<u8>())
+    try { s.input.scroll(mut s.hyprland, mut s.wayland, wheel)? } catch {
+        sys.Failed { reason } => {
+            s.abandon_input()
+            fail sys.Failed { reason: reason.clone() }
+        }
+    }
+}
+
 /// Ask Hyprland for a window whose frames are `width` by `height`.
 priv fn Stream.resize(mut s: Stream, width: u32, height: u32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     let percent: u64 = if s.hyprland.window(s.window)? is .Some(client) {
@@ -97,16 +122,18 @@ priv fn Stream.resize(mut s: Stream, width: u32, height: u32) needs { sys.Shim, 
     } else {
         100
     }
-    let target_width = (width.to_u64() * 100 + percent / 2) / percent
-    let target_height = (height.to_u64() * 100 + percent / 2) / percent
-    s.hyprland.resize_window(s.address, target_width, target_height)?
+    s.hyprland.resize_window(s.address, hypr.unscaled(width, percent), hypr.unscaled(height, percent))?
 }
 
-/// Apply up to 32 consumer packets. Returns whether input must be released and
-/// whether the consumer closed the stream.
+/// Apply the consumer packets that have arrived, in order. Wheel steps with
+/// nothing between them are sent on together. Returns whether input must be
+/// released and whether the consumer closed the stream.
 priv fn Stream.receive(mut s: Stream) -> (bool, bool) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     let release = false
-    for _ in 0..32 {
+    let closed = false
+    let started = std.sys.Clock.now()
+    s.backlog = true
+    for _ in 0..MAX_PACKETS {
         let scanned = protocol.scan(s.inbox.view_of(), s.eof, protocol.MAX_CLIPBOARD.to_u32()) catch {
             protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked =>
                 fail sys.Failed { reason: transport.framing_error(s.inbox.view_of()) }
@@ -115,13 +142,30 @@ priv fn Stream.receive(mut s: Stream) -> (bool, bool) needs { sys.Shim, std.os.L
             .Ready { packet, consumed } => {
                 s.inbox.consume(consumed)
                 let command = s.consumer.receive(packet)?
+                if command is .Nothing { continue }
+                if command is .Inject(.Button { button, pressed }) && (button == 4 || button == 5) {
+                    if pressed { s.wheel.push(button) }
+                    continue
+                }
+                // Some consumers repeat the position with each wheel step.
+                if !s.wheel.is_empty() && command is .Inject(.Motion { x, y }) && s.input.at(x, y) { continue }
+                s.scroll()?
                 if s.perform(command)? { release = true }
+                if std.sys.Clock.now() - started >= INPUT_NS { break }
             }
-            .Empty => return (release, true)
-            .Incomplete => break
+            .Empty => {
+                closed = true
+                s.backlog = false
+                break
+            }
+            .Incomplete => {
+                s.backlog = false
+                break
+            }
         }
     }
-    (release, false)
+    s.scroll()?
+    (release, closed)
 }
 
 priv fn Stream.destroyed(mut s: Stream) -> Step fails { sys.Failed } {
@@ -129,7 +173,7 @@ priv fn Stream.destroyed(mut s: Stream) -> Step fails { sys.Failed } {
     .Destroyed
 }
 
-priv fn Stream.hyprland_events(mut s: Stream, move events: Vec<hypr.Event>) -> Step needs { sys.Shim, std.sys.Clock } fails { sys.Failed } {
+priv fn Stream.hyprland_events(mut s: Stream, move events: Vec<hypr.Event>) -> Step needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     for event in events {
         match event {
             .Closed(address) => if address == s.address {
@@ -201,7 +245,7 @@ priv fn Stream.turn(mut s: Stream, mut scratch: std.bytes.Bytes, mut arrived: Ve
     let ready = sys.poll(
         [reading, s.wayland.fd(), s.events.fd(), writing, signals],
         [sys.POLLIN, sys.POLLIN, sys.POLLIN, sys.POLLOUT, sys.POLLIN],
-        TICK_MS,
+        if s.backlog { 0 } else { TICK_MS },
     )?
     if (ready & 1) != 0 {
         let room = scratch.slice_mut(0, 65536)
@@ -241,15 +285,32 @@ priv fn Stream.turn(mut s: Stream, mut scratch: std.bytes.Bytes, mut arrived: Ve
     if s.wayland.take_frame() is .Some(frame) {
         if s.consumer.negotiated && !s.consumer.paused && !s.hidden {
             s.failures = 0
-            let update = std.bytes.Bytes.new()
-            let window = protocol.Message.Window { width: frame.width, height: frame.height, title: s.title.clone() }
-            transport.encode(s.consumer.generation, transport.WINDOW, window, mut update)?
-            let pixels = protocol.Message.Frame { width: frame.width, height: frame.height, rgba: frame.rgba.clone() }
-            transport.encode(s.consumer.generation, transport.WINDOW, pixels, mut update)?
-            s.out.publish(update)
+            s.publish_frame(frame)?
         }
+        frame.discard()
     }
     .Go
+}
+
+/// Queue a Window and Frame pair. The frame header is written here so that the
+/// pixels go straight from shared memory into the output.
+priv fn Stream.publish_frame(mut s: Stream, frame: wayland.Frame) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+    let size = frame.width.to_u64() * frame.height.to_u64() * 4
+    let update = std.bytes.Bytes.new()
+    // Room for both headers and the longest title.
+    update.reserve(size + protocol.MAX_TEXT + 80)
+    let window = protocol.Message.Window { width: frame.width, height: frame.height, title: s.title.clone() }
+    transport.encode(s.consumer.generation, transport.WINDOW, window, mut update)?
+    let header = protocol.Header { kind: 4, size: (size + 8).to_u32(), generation: s.consumer.generation, window: transport.WINDOW }
+    let .Some(head) = protocol.encode(header) else {
+        fail sys.Failed { reason: "invalid message payload" }
+    }
+    update.push_bytes(head.view_of())
+    update.push_u32_le(frame.width)
+    update.push_u32_le(frame.height)
+    frame.read_into(mut update)?
+    s.out.publish_frame(update)
+    s.input.framed(frame.width, frame.height)
 }
 
 /// Deliver the terminal state when possible, but never hang on a stalled
@@ -356,6 +417,8 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, gene
         consumer: transport.Consumer.new(generation, offered)
         out: transport.Outbox.new(hello)
         inbox: std.bytes.Bytes.new()
+        wheel: Vec.new<u8>()
+        backlog: false
         eof: false
         address: address
         window: window

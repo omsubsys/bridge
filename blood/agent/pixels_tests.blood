@@ -4,36 +4,88 @@ priv fn layout(format: u32, width: u32, height: u32, stride: u32) -> Layout {
     Layout { format: format, width: width, height: height, stride: stride }
 }
 
-priv fn refused(l: Layout, data: [u8]) -> bool {
-    try { let _ = convert(l, false, data)? } catch {
+/// Read `data` through shared memory, after other bytes that must survive.
+priv fn converted(l: Layout, y_invert: bool, data: [u8]) -> Vec<u8> needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+    let memory = sys.Shim.wb_shm(data.len())
+    assert memory >= 0
+    defer sys.close(memory)
+    assert sys.Shim.wb_write_shm(memory, data) == 0
+    let out = std.bytes.Bytes.new()
+    out.push_str("keep")
+    read(l, y_invert, memory, mut out)?
+    assert std.bytes.eq(out.view_range(0, 4), std.bytes.of_str("keep").view_of())
+    out.view_range(4, out.len()).to_vec()
+}
+
+priv fn refused(l: Layout, data: [u8]) -> bool needs { sys.Shim, std.os.Libc } {
+    try { let _ = converted(l, false, data)? } catch {
         sys.Failed { .. } => return true
     }
     false
 }
 
 test "converts padded ARGB and XRGB rows, ignoring the unused byte" {
-    let data: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 10, 11, 12, 13, 14, 15, 16, 17, 9, 9, 9, 9]
-    let want: Vec<u8> = [3, 2, 1, 255, 7, 6, 5, 255, 12, 11, 10, 255, 16, 15, 14, 255]
-    for format in [FORMAT_ARGB8888, FORMAT_XRGB8888] {
-        assert convert(layout(format, 2, 2, 12), false, data)? == want
+    provide { std.os.Libc, sys.Shim } {
+        let data: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 10, 11, 12, 13, 14, 15, 16, 17, 9, 9, 9, 9]
+        let want: Vec<u8> = [3, 2, 1, 255, 7, 6, 5, 255, 12, 11, 10, 255, 16, 15, 14, 255]
+        for format in [FORMAT_ARGB8888, FORMAT_XRGB8888] {
+            assert converted(layout(format, 2, 2, 12), false, data.view_of())? == want
+        }
+        data[3] = 0
+        data[7] = 0
+        assert converted(layout(FORMAT_XRGB8888, 2, 2, 12), false, data.view_of())? == want
     }
-    data[3] = 0
-    data[7] = 0
-    assert convert(layout(FORMAT_XRGB8888, 2, 2, 12), false, data)? == want
+}
+
+test "every width, stride and row order matches a byte by byte conversion" {
+    provide { std.os.Libc, sys.Shim } {
+        // Widths around the four pixels converted at once.
+        for format in [FORMAT_ARGB8888, FORMAT_XRGB8888] {
+            for width in [1u32, 2, 3, 4, 5, 7, 8, 9, 17] {
+                for padding in [0u32, 1, 4, 12, 13] {
+                    for y_invert in [false, true] {
+                        let height: u32 = 3
+                        let stride = width * 4 + padding
+                        let data = Vec.new<u8>()
+                        for i in 0..(stride * height).to_u64() {
+                            data.push((i * 7 % 251).to_u8())
+                        }
+                        let want = Vec.new<u8>()
+                        for row in 0..height.to_u64() {
+                            let from = if y_invert { height.to_u64() - 1 - row } else { row }
+                            for column in 0..width.to_u64() {
+                                let at = from * stride.to_u64() + column * 4
+                                want.push(data[at + 2])
+                                want.push(data[at + 1])
+                                want.push(data[at])
+                                want.push(255u8)
+                            }
+                        }
+                        let got = converted(layout(format, width, height, stride), y_invert, data.view_of())?
+                        assert got == want
+                    }
+                }
+            }
+        }
+    }
 }
 
 test "flips inverted rows" {
-    let data: Vec<u8> = [1, 2, 3, 4, 5, 0, 0, 0, 6, 7, 8, 9, 0, 0, 0, 0]
-    let want: Vec<u8> = [8, 7, 6, 255, 3, 2, 1, 255]
-    assert convert(layout(FORMAT_XRGB8888, 1, 2, 8), true, data)? == want
+    provide { std.os.Libc, sys.Shim } {
+        let data: Vec<u8> = [1, 2, 3, 4, 5, 0, 0, 0, 6, 7, 8, 9, 0, 0, 0, 0]
+        let want: Vec<u8> = [8, 7, 6, 255, 3, 2, 1, 255]
+        assert converted(layout(FORMAT_XRGB8888, 1, 2, 8), true, data.view_of())? == want
+    }
 }
 
 test "rejects bad geometry, formats and buffers" {
-    let empty = Vec.new<u8>()
-    assert refused(layout(2, 1, 1, 4), Vec.filled<u8>(4, 0))
-    assert refused(layout(0, 0, 1, 4), empty)
-    assert refused(layout(0, 16385, 1, 65540), empty)
-    assert refused(layout(0, 2, 1, 7), Vec.filled<u8>(16, 0))
-    assert refused(layout(0, 2, 1, 8), Vec.filled<u8>(7, 0))
-    assert refused(layout(1, 1, 2, 4), Vec.filled<u8>(7, 0))
+    provide { std.os.Libc, sys.Shim } {
+        let some = Vec.filled<u8>(16, 0)
+        assert refused(layout(2, 1, 1, 4), some.view_of())
+        assert refused(layout(0, 0, 1, 4), some.view_of())
+        assert refused(layout(0, 16385, 1, 65540), some.view_of())
+        assert refused(layout(0, 2, 1, 7), some.view_of())
+        assert refused(layout(0, 2, 1, 8), Vec.filled<u8>(7, 0).view_of())
+        assert refused(layout(1, 1, 2, 4), Vec.filled<u8>(7, 0).view_of())
+    }
 }

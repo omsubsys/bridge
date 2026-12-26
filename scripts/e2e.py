@@ -4,13 +4,19 @@
 Usage: e2e.py AGENT [NAME-SUBSTRING...]
 """
 
+import faulthandler
+import itertools
+import json
 import os
+import queue
 import re
+import select
 import shutil
 import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +30,7 @@ SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "blood",
 KEY_A, KEY_B, KEY_SHIFT, KEY_CAPS = 30, 48, 42, 58  # evdev codes
 USAGE = "usage: wayland-bridge-agent --wayland-display DISPLAY --instance SIGNATURE [--window ID [--allow-input]]"
 TESTS = []
+MARKERS = itertools.count(200)
 
 
 def test(function):
@@ -213,13 +220,13 @@ def streams_input_and_lifecycle(fixture):
 
     # Motion on an unfocused window does not move the desktop pointer.
     stream.motion(5, 6)
-    time.sleep(0.08)
-    assert not fixture.hypr.dispatches()
+    settled(fixture, stream)
+    assert not acted(fixture)
 
     # A button press focuses the window, warps the pointer and clicks.
     stream.button(1, True)
     until(lambda: (LEFT_BUTTON, 1) in fixture.wayland.buttons(), "press")
-    assert fixture.hypr.dispatches() == ["focuswindow address:0x12345678", "movecursor 105 206"]
+    assert acted(fixture) == ["focuswindow address:0x12345678", "movecursor 105 206"]
     stream.motion(7, 8)
     until(lambda: "movecursor 107 208" in fixture.hypr.dispatches(), "drag")
     stream.button(1, False)
@@ -407,11 +414,11 @@ def focus_loss_releases_held_input(fixture):
     fixture.hypr.active = "0x999"
     released(fixture)
     # Keys are dropped while unfocused, and motion no longer moves the pointer.
-    keys, moves = len(fixture.wayland.keys()), len(fixture.hypr.dispatches())
+    keys, moves = len(fixture.wayland.keys()), acted(fixture)
     stream.key(B, True)
     stream.motion(1, 1)
-    time.sleep(0.15)
-    assert len(fixture.wayland.keys()) == keys and len(fixture.hypr.dispatches()) == moves
+    settled(fixture, stream)
+    assert len(fixture.wayland.keys()) == keys and acted(fixture) == moves
 
 
 @test
@@ -570,11 +577,12 @@ def slow_consumers_get_the_newest_frame(fixture):
     hello = stream.process.stdout.read(36)
     stream.generation = struct.unpack_from("<Q", hello, 16)[0]
     stream.handshake(CAPTURE)
-    time.sleep(0.4)
+    copies = lambda: len(fixture.wayland.requests(name="copy"))
+    until(lambda: copies() >= 3, "queued frames")
     fixture.hypr.emit("windowtitle>>12345678,newest")
-    captures = len(fixture.wayland.requests(name="capture_toplevel"))
-    time.sleep(0.4)
-    assert len(fixture.wayland.requests(name="capture_toplevel")) > captures, "capture stalled"
+    # Captures go on, and the newer ones carry the title.
+    seen = copies()
+    until(lambda: copies() >= seen + 3, "captures while the consumer is stalled")
     stream.start_reading()
     titles = []
     deadline = time.monotonic() + 5
@@ -593,7 +601,7 @@ def destroy_to_a_stalled_consumer_times_out(fixture):
     hello = stream.process.stdout.read(36)
     stream.generation = struct.unpack_from("<Q", hello, 16)[0]
     stream.handshake(CAPTURE)
-    time.sleep(0.3)
+    until(lambda: len(fixture.wayland.requests(name="copy")) >= 3, "queued frames")
     fixture.hypr.emit("closewindow>>12345678")
     started = time.monotonic()
     status, err = stream.wait(timeout=8)
@@ -617,15 +625,807 @@ def hyprland_that_never_answers_times_out(fixture):
 
 
 
+def settled(fixture, stream):
+    """Wait until the agent has acted on every packet sent so far, and the
+    compositor has what it sent."""
+    fixture.hypr.resizes = False  # these resizes are only a marker
+    # The agent writes to the compositor at the end of a turn, so the second
+    # marker is read after what came before the first has been written.
+    for _ in range(2):
+        size = next(MARKERS)
+        stream.resize(size, size)
+        until(lambda: any(f"exact {size} {size}," in d for d in fixture.hypr.dispatches()), "the agent to catch up")
+    until(fixture.wayland.drained, "the compositor to catch up")
+
+
+def acted(fixture):
+    """The dispatches, without the markers `settled` leaves."""
+    return [d for d in fixture.hypr.dispatches() if not re.search(r"exact (\d+) \1,", d)]
+
+
+def axes(fixture):
+    return [a[2] for _, _, a in fixture.wayland.requests(name="axis")]
+
+
+def pointed(fixture, x=5, y=6, **options):
+    """A stream with the pointer position known and the window not focused."""
+    stream = fixture.stream(allow_input=True, **options)
+    stream.expect(FRAME)
+    stream.motion(x, y)
+    return stream
+
+
+def scroll(stream):
+    stream.button(4, True)
+    stream.button(4, False)
+
+
+def click(stream):
+    stream.button(1, True)
+    stream.button(1, False)
+
+
+@test
+def scroll_warps_to_the_window_without_focusing_it(fixture):
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    fixture.hypr.active = "0x999"
+    scroll(stream)  # no position yet, so there is nowhere to scroll
+    settled(fixture, stream)
+    assert not axes(fixture)
+    stream.motion(5, 6)
+    scroll(stream)
+    settled(fixture, stream)
+    assert axes(fixture) == [-15.0]
+    moves = [d for d in fixture.hypr.dispatches() if not d.startswith("resize")]
+    assert moves == ["movecursor 105 206"] and fixture.hypr.active == "0x999", moves
+
+
+def over(**changes):
+    """A floating window over the top left quarter of the fixture window."""
+    return client(address="0x999", at=[90, 190], size=[50, 40], floating=True, **changes)
+
+
+@test
+def scroll_and_click_never_reach_what_covers_the_window(fixture):
+    monitors = [{"id": 0, "name": "A", "width": 1280, "height": 720, "scale": 1,
+                 "activeWorkspace": {"name": "1"}, "specialWorkspace": {"name": ""}}]
+    bar = {"A": {"levels": {"2": [{"x": 0, "y": 0, "w": 1280, "h": 220}]}}}
+    covers = {
+        "a floating window": lambda: fixture.hypr.clients.append(over()),
+        "a bar": lambda: fixture.hypr.replies.update({"j/layers": json.dumps(bar).encode()}),
+        "another workspace": lambda: fixture.hypr.clients[0].update(workspace={"name": "2"}),
+        "a special workspace": lambda: monitors[0].update(specialWorkspace={"name": "special:x"}),
+    }
+    stream = pointed(fixture)
+    for name, cover in covers.items():
+        fixture.hypr.clients = [client()]
+        fixture.hypr.replies.clear()
+        monitors[0]["specialWorkspace"] = {"name": ""}
+        cover()
+        fixture.hypr.replies["j/monitors"] = json.dumps(monitors).encode()
+        for active in (ADDRESS, "0x999"):
+            settled(fixture, stream)
+            fixture.hypr.active = active
+            moves = len([d for d in fixture.hypr.dispatches() if d.startswith("movecursor")])
+            scroll(stream)
+            settled(fixture, stream)
+            assert not axes(fixture), (name, "scrolled")
+            assert len([d for d in fixture.hypr.dispatches() if d.startswith("movecursor")]) == moves, name
+        moves = len([d for d in fixture.hypr.dispatches() if d.startswith("movecursor")])
+        click(stream)
+        settled(fixture, stream)
+        assert not fixture.wayland.buttons(), (name, "clicked")
+        assert len([d for d in fixture.hypr.dispatches() if d.startswith("movecursor")]) == moves, name
+    # Uncovered, both arrive.
+    fixture.hypr.clients = [client(), over()]
+    fixture.hypr.replies.clear()
+    stream.motion(80, 50)
+    scroll(stream)
+    click(stream)
+    settled(fixture, stream)
+    assert axes(fixture) == [-15.0] and fixture.wayland.buttons() == [(LEFT_BUTTON, 1), (LEFT_BUTTON, 0)]
+
+
+@test
+def a_window_that_appears_during_the_warp_gets_nothing(fixture):
+    stream = pointed(fixture)
+    for send in (scroll, click):
+        settled(fixture, stream)
+        fixture.hypr.clients = [client()]
+        fixture.hypr.active = ADDRESS
+        fixture.hypr.pointer = (0, 0)
+        fixture.hypr.after["dispatch movecursor"] = lambda: fixture.hypr.clients.append(over())
+        send(stream)
+        settled(fixture, stream)
+        assert not axes(fixture) and not fixture.wayland.buttons(), send.__name__
+
+
+@test
+def scroll_to_an_unfocused_window_needs_the_pointer_to_follow(fixture):
+    fixture.hypr.replies["j/getoption input:follow_mouse"] = b'{"option": "input:follow_mouse", "int": 0, "set": true}'
+    stream = pointed(fixture)
+    scroll(stream)
+    settled(fixture, stream)
+    assert not axes(fixture)
+    fixture.hypr.active = ADDRESS
+    scroll(stream)
+    settled(fixture, stream)
+    assert axes(fixture) == [-15.0]
+
+
+@test
+def a_press_is_refused_unless_focus_took_effect(fixture):
+    fixture.hypr.focus_moves = False
+    stream = pointed(fixture)
+    stream.button(1, True)
+    assert stream.wait() == (1, "wayland-bridge-agent: selected window is not focused\n")
+    assert not fixture.wayland.buttons()
+
+
+@test
+def a_drag_moves_the_pointer_without_focus(fixture):
+    stream = pointed(fixture)
+    stream.button(1, True)
+    settled(fixture, stream)
+    # Focus goes elsewhere while the agent is handling the next motion.
+    fixture.hypr.after["j/clients"] = lambda: setattr(fixture.hypr, "active", "0x999")
+    stream.motion(7, 8)
+    until(lambda: "movecursor 107 208" in fixture.hypr.dispatches(), "the drag")
+    until(lambda: (LEFT_BUTTON, 0) in fixture.wayland.buttons(), "release")
+
+
+@test
+def released_buttons_are_followed_by_a_pointer_frame(fixture):
+    stream = fixture.stream(allow_input=True)
+    holding(fixture, stream)
+    stream.eof()
+    assert stream.wait() == (0, "")
+    pointer = [name for _, name, _ in fixture.wayland.requests("zwlr_virtual_pointer_v1")]
+    assert pointer[-2:] == ["button", "frame"], pointer
+
+
+@test
+def exit_waits_for_the_compositor_to_take_the_releases(fixture):
+    stream = fixture.stream(allow_input=True)
+    holding(fixture, stream)
+    fixture.wayland.hold_sync = True
+    stream.eof()
+    until(lambda: fixture.wayland.held_syncs, "the sync")
+    try:
+        stream.process.wait(0.2)
+        raise AssertionError("closed before the compositor answered")
+    except subprocess.TimeoutExpired:
+        pass
+    fixture.wayland.answer_syncs()
+    assert stream.wait() == (0, "")
+
+
+@test
+def capture_resources_are_freed(fixture):
+    def descriptors():
+        return len(os.listdir(f"/proc/{stream.process.pid}/fd"))
+
+    stream = fixture.stream()
+    stream.expect(FRAME)
+    before = descriptors()
+    for _ in range(20):
+        stream.expect(FRAME)
+    # One capture may be under way, holding one of each.
+    assert descriptors() <= before + 1, (before, descriptors())
+    assert fixture.wayland.alive("wl_shm_pool") <= 1 and fixture.wayland.alive("wl_buffer") <= 1
+    assert len(fixture.wayland.requests("wl_buffer", "destroy")) >= 20
+    assert len(fixture.wayland.requests("wl_shm_pool", "destroy")) >= 20
+
+
+@test
+def no_frame_is_sent_while_paused(fixture):
+    fixture.wayland.auto = False
+    stream = fixture.stream()
+    until(lambda: fixture.wayland.requests(name="capture_toplevel"), "a capture")
+    stream.pause()
+    time.sleep(0.1)
+    fixture.wayland.allow()  # the capture under way finishes
+    until(lambda: fixture.wayland.requests(name="copy"), "the copy")
+    try:
+        raise AssertionError(f"sent {stream.next(0.3)[0]} while paused")
+    except queue.Empty:
+        pass
+    assert len(fixture.wayland.requests(name="capture_toplevel")) == 1
+
+
+@test
+def pause_discards_queued_frames(fixture):
+    # Frames far larger than a pipe buffer.
+    fixture.wayland.width, fixture.wayland.height = 512, 384
+    fixture.hypr.clients = [client(size=[512, 384])]
+    stream = fixture.stream(allow_input=True, read=False)
+    hello = stream.process.stdout.read(36)
+    stream.generation = struct.unpack_from("<Q", hello, 16)[0]
+    stream.handshake(CAPTURE | CAN_INPUT)
+    # One frame is part written and another waits behind it.
+    until(lambda: len(fixture.wayland.requests(name="copy")) >= 3, "queued frames")
+    released = len(fixture.wayland.modifiers())
+    stream.pause()
+    stream.release_all()  # the second release shows that Pause has been handled
+    until(lambda: len(fixture.wayland.modifiers()) >= released + 2, "the pause")
+    stream.start_reading()
+    assert stream.expect(WINDOW) and stream.next()[0] == FRAME
+    try:
+        raise AssertionError(f"message {stream.next(0.3)[0]} was queued through Pause")
+    except queue.Empty:
+        pass
+    stream.resume()
+    stream.expect(WINDOW)
+    assert stream.next()[0] == FRAME
+
+
+@test
+def a_successful_capture_resets_the_failure_count(fixture):
+    fixture.wayland.auto = False
+    stream = fixture.stream()
+    for _ in range(3):
+        fixture.wayland.fail_next = 2
+        fixture.wayland.allow()
+        stream.expect(FRAME)
+    assert stream.process.poll() is None
+
+
+@test
+def signals_ignored_at_startup_stay_ignored(fixture):
+    ignored = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)
+    for number in ignored:
+        with Fixture(fixture.agent) as other:
+            # The child inherits the disposition, as under nohup.
+            stream = other.stream(ignoring=number)
+            stream.expect(FRAME)
+            stream.signal(number)
+            for _ in range(5):
+                stream.expect(FRAME)
+            assert stream.process.poll() is None, number
+            stream.eof()
+            assert stream.wait() == (0, "")
+
+
+def stalled_compositor(fixture, end):
+    """Hold Shift, stop reading Wayland and send far more scrolls than fit."""
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    fixture.hypr.active = ADDRESS
+    stream.motion(5, 6)
+    stream.key(SHIFT, True)
+    until(lambda: (KEY_SHIFT, 1) in fixture.wayland.keys(), "shift")
+    fixture.wayland.stall = True
+    blob = packet(INPUT, stream.generation, 1, struct.pack("<BBB", 1, 4, 1)) * 30000
+
+    def flood():
+        try:
+            stream.write(blob)
+            if end == "eof":
+                stream.eof()
+        except (OSError, ValueError):
+            pass  # the agent has gone
+
+    writer = threading.Thread(target=flood, daemon=True)
+    writer.start()
+    # Wait for the agent to stop asking Hyprland anything: it is stuck sending.
+    seen = [0, time.monotonic()]
+
+    def stuck():
+        if len(fixture.hypr.log) != seen[0]:
+            seen[:] = len(fixture.hypr.log), time.monotonic()
+        return time.monotonic() - seen[1] > 0.5
+
+    until(stuck, "the send to block", 60)
+    started = time.monotonic()
+    if end == "sigterm":
+        stream.signal(signal.SIGTERM)
+    status, err = stream.wait(timeout=6)
+    assert time.monotonic() - started < 5
+    stopped = (1, "wayland-bridge-agent: Wayland compositor stopped reading\n")
+    assert (status, err) == stopped or (end == "sigterm" and status == -signal.SIGTERM), (status, err)
+    writer.join(5)
+
+
+@test
+def a_stalled_compositor_does_not_hold_off_sigterm(fixture):
+    stalled_compositor(fixture, "sigterm")
+
+
+@test
+def a_stalled_compositor_does_not_hold_off_end_of_input(fixture):
+    stalled_compositor(fixture, "eof")
+
+
+@test
+def a_compositor_that_never_answers_times_out(fixture):
+    fixture.wayland.hold_sync = True
+    started = time.monotonic()
+    stream = fixture.stream(read=False)
+    assert stream.wait(timeout=10) == (1, "wayland-bridge-agent: Wayland compositor did not answer in time\n")
+    assert 4.8 < time.monotonic() - started < 8
+
+
+@test
+def fractional_scale_maps_by_frame_and_window_size(fixture):
+    # 1920 logical pixels at 5/3, which Hyprland reports as 1.67.
+    fixture.wayland.width, fixture.wayland.height = 3200, 64
+    fixture.hypr.scale = 1.67
+    fixture.hypr.clients = [client(size=[1920, 38])]
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    fixture.hypr.active = ADDRESS
+    stream.motion(3000, 63)
+    stream.motion(3199, 0)
+    until(lambda: "movecursor 2019 200" in fixture.hypr.dispatches(), "the last column")
+    assert "movecursor 1900 237" in fixture.hypr.dispatches(), fixture.hypr.dispatches()
+    stream.resize(3200, 100)
+    until(lambda: any("exact 1920 60," in d for d in fixture.hypr.dispatches()), "resize")
+    stream.motion(3200, 0)
+    assert stream.wait() == (1, "wayland-bridge-agent: pointer outside window\n")
+
+
+def wheel_stream(fixture, count, button=4):
+    return packet(INPUT, fixture.generation, 1, struct.pack("<BBB", 1, button, 1)) * count
+
+
+def input_log(fixture):
+    """What reached the compositor's virtual devices, in order."""
+    names = []
+    for _, name, args in fixture.wayland.requests():
+        if name == "axis":
+            names.append("up" if args[2] < 0 else "down")
+        elif name in ("button", "key"):
+            names.append(f"{name} {args[1]} {args[2]}")
+    return names
+
+
+def looks(fixture):
+    return [r for r in fixture.hypr.log if r.startswith("[[BATCH]]")]
+
+
+def focused(fixture, x=5, y=6):
+    """A stream with the window focused and the pointer on it."""
+    fixture.hypr.active = ADDRESS
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    stream.motion(x, y)
+    until(lambda: fixture.hypr.dispatches(), "the warp")
+    return stream
+
+
+@test
+def input_where_the_pointer_is_takes_one_request(fixture):
+    stream = focused(fixture)
+    for send, done in ((scroll, lambda: axes(fixture)), (click, lambda: len(fixture.wayland.buttons()) == 2)):
+        settled(fixture, stream)
+        start = len(fixture.hypr.log)
+        send(stream)
+        until(done, send.__name__)
+        # A held button adds the loop's own focus check.
+        asked = [r for r in fixture.hypr.log[start:] if r != "j/activewindow"]
+        assert len(asked) == 1 and asked[0].startswith("[[BATCH]]"), asked
+    assert acted(fixture) == ["movecursor 105 206"]
+
+
+@test
+def queued_wheel_steps_share_a_look(fixture):
+    stream = focused(fixture)
+    settled(fixture, stream)
+    fixture.hypr.delay = 0.02
+    start = len(fixture.hypr.log)
+    stream.write(wheel_stream(stream, 200))
+    started = time.monotonic()
+    stream.key(A, True)
+    until(lambda: (KEY_A, 1) in fixture.wayland.keys(), "the key")
+    assert time.monotonic() - started < 1, time.monotonic() - started
+    assert axes(fixture) == [-15.0] * 200
+    assert len(fixture.hypr.log) - start <= 8, len(fixture.hypr.log) - start
+
+
+@test
+def a_long_scroll_leaves_frames_and_keys_flowing(fixture):
+    stream = focused(fixture)
+    settled(fixture, stream)
+    fixture.hypr.delay = 0.005
+    captures = len(fixture.wayland.requests(name="capture_toplevel"))
+    started = time.monotonic()
+    for i in range(150):
+        # The position is repeated with every other step, as some consumers do.
+        if i % 2:
+            stream.motion(5, 6)
+        scroll(stream)
+        time.sleep(max(0, started + (i + 1) * 0.007 - time.monotonic()))
+    sent = time.monotonic()
+    stream.key(A, True)
+    until(lambda: (KEY_A, 1) in fixture.wayland.keys(), "the key")
+    assert time.monotonic() - sent < 0.3, time.monotonic() - sent
+    assert len(axes(fixture)) == 150
+    frames = len(fixture.wayland.requests(name="capture_toplevel")) - captures
+    # About 25 a second here; a loaded CI machine has managed 14, and frames that
+    # wait for the scrolling to stop come to almost none.
+    assert frames > 8 * (sent - started), (frames, sent - started)
+
+
+@test
+def wheel_steps_keep_their_order_among_other_input(fixture):
+    stream = focused(fixture)
+    settled(fixture, stream)
+    fixture.hypr.delay = 0.02
+    stream.write(wheel_stream(stream, 2))
+    stream.button(1, True)
+    stream.write(wheel_stream(stream, 1, 5))
+    stream.button(1, False)
+    stream.key(A, True)
+    scroll(stream)
+    stream.key(A, False)
+    stream.motion(7, 8)
+    stream.write(wheel_stream(stream, 1, 5))
+    until(lambda: len(input_log(fixture)) == 9, "the input")
+    assert input_log(fixture) == [
+        "up", "up", f"button {LEFT_BUTTON} 1", "down", f"button {LEFT_BUTTON} 0",
+        f"key {KEY_A} 1", "up", f"key {KEY_A} 0", "down",
+    ], input_log(fixture)
+
+
+@test
+def a_pointer_that_did_not_land_gets_nothing(fixture):
+    # A window partly off the screen: Hyprland stops the pointer at the edge.
+    fixture.hypr.replies["j/cursorpos"] = b'{"x": 105, "y": 0}'
+    stream = pointed(fixture)
+    fixture.hypr.active = ADDRESS
+    scroll(stream)
+    click(stream)
+    settled(fixture, stream)
+    assert not axes(fixture) and not fixture.wayland.buttons()
+
+
+def screen(fixture, layers, fullscreen):
+    """A monitor the window is on, with these layer surfaces by level."""
+    monitors = [{"id": 0, "name": "A", "x": 0, "y": 0, "width": 1280, "height": 720, "scale": 1,
+                 "reserved": [0, 220, 0, 0],
+                 "activeWorkspace": {"name": "1"}, "specialWorkspace": {"name": ""}}]
+    fixture.hypr.replies["j/monitors"] = json.dumps(monitors).encode()
+    fixture.hypr.replies["j/layers"] = json.dumps({"A": {"levels": layers}}).encode()
+    fixture.hypr.clients = [client(fullscreen=fullscreen)]
+
+
+@test
+def a_bar_hidden_under_fullscreen_takes_nothing(fixture):
+    bar = {"x": 0, "y": 0, "w": 1280, "h": 220}
+    stream = focused(fixture)
+    for level, alpha, fullscreen, reached in (
+        ("2", 0, 2, True),  # there when the window went fullscreen
+        ("2", 1, 2, False),  # mapped since
+        ("2", 0, 0, False),
+        ("2", 0, 1, False),  # maximized leaves the bar showing
+        ("3", 0, 2, False),
+    ):
+        settled(fixture, stream)
+        screen(fixture, {level: [dict(bar, alpha=alpha)]}, fullscreen)
+        before = len(axes(fixture)), len(fixture.wayland.buttons())
+        scroll(stream)
+        click(stream)
+        settled(fixture, stream)
+        after = len(axes(fixture)), len(fixture.wayland.buttons())
+        assert (after != before) == reached, (level, alpha, fullscreen, before, after)
+
+
+def omarchy(fixture):
+    """Omarchy's shell as it sits idle on a 1920x1080 screen: a 26 px bar, the
+    notification surface along the right with an empty input region and the dock
+    surface along the bottom, which only its icons take input on."""
+    monitors = [{"id": 0, "name": "A", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1,
+                 "reserved": [0, 26, 0, 0], "transform": 0,
+                 "activeWorkspace": {"name": "1"}, "specialWorkspace": {"name": ""}}]
+    surfaces = {"2": [{"x": 0, "y": 0, "w": 1920, "h": 26, "alpha": 1},
+                      {"x": 0, "y": 873, "w": 1920, "h": 207, "alpha": 1}],
+                "3": [{"x": 1340, "y": 0, "w": 580, "h": 1080, "alpha": 1}]}
+    fixture.hypr.replies["j/monitors"] = json.dumps(monitors).encode()
+    fixture.hypr.replies["j/layers"] = json.dumps({"A": {"levels": surfaces}}).encode()
+    fixture.wayland.width, fixture.wayland.height = 960, 540
+
+
+@test
+def idle_shell_layers_take_nothing_outside_the_reserved_strips(fixture):
+    omarchy(fixture)
+    fixture.hypr.clients = [client(at=[0, 0], size=[1920, 1080], floating=True)]
+    stream = focused(fixture, 300, 200)
+    # Frame pixels are two desktop pixels each.
+    for x, y, reached in (
+        (750, 200, True),  # under the notification surface
+        (300, 450, True),  # under the dock surface
+        (950, 500, True),  # under both
+        (300, 5, False),  # on the bar
+        (750, 12, False),
+        (300, 13, True),
+    ):
+        settled(fixture, stream)
+        before = len(axes(fixture)), len(fixture.wayland.buttons())
+        stream.motion(x, y)
+        scroll(stream)
+        click(stream)
+        settled(fixture, stream)
+        after = len(axes(fixture)), len(fixture.wayland.buttons())
+        assert (after == (before[0] + 1, before[1] + 2)) if reached else (after == before), (x, y, before, after)
+
+
+@test
+def a_locked_pointer_still_clicks_and_scrolls_its_window(fixture):
+    fixture.hypr.lock = (150, 230)  # inside the window, away from where input is sent
+    stream = pointed(fixture)
+    fixture.hypr.active = ADDRESS
+    scroll(stream)
+    click(stream)
+    settled(fixture, stream)
+    assert axes(fixture) == [-15.0] and len(fixture.wayland.buttons()) == 2, (
+        axes(fixture), fixture.wayland.buttons(), fixture.hypr.dispatches())
+
+
+@test
+def a_pointer_held_on_another_window_gets_nothing(fixture):
+    fixture.hypr.clients = [client(), over()]
+    fixture.hypr.lock = (110, 210)  # inside the window, under the one over it
+    stream = pointed(fixture, 80, 50)
+    fixture.hypr.active = ADDRESS
+    scroll(stream)
+    click(stream)
+    settled(fixture, stream)
+    assert not axes(fixture) and not fixture.wayland.buttons()
+
+
+@test
+def a_press_that_would_resize_a_neighbour_is_dropped(fixture):
+    # A floating window ending 12 px left of the point.
+    beside = client(address="0x999", at=[43, 190], size=[50, 40], floating=True)
+    fixture.hypr.clients = [client(), beside]
+    stream = pointed(fixture)
+    fixture.hypr.active = ADDRESS
+    click(stream)
+    settled(fixture, stream)
+    assert len(fixture.wayland.buttons()) == 2, "without resize_on_border it is clear of the border"
+    fixture.hypr.options.update({"general:resize_on_border": 1, "general:border_size": 2,
+                                 "general:extend_border_grab_area": 15})
+    click(stream)
+    settled(fixture, stream)
+    assert len(fixture.wayland.buttons()) == 2
+    fixture.hypr.options["general:extend_border_grab_area"] = 8
+    click(stream)
+    settled(fixture, stream)
+    assert len(fixture.wayland.buttons()) == 4
+
+
+@test
+def a_dropped_input_is_reported_at_a_limited_rate(fixture):
+    fixture.hypr.clients = [client(), over()]
+    stream = pointed(fixture)
+    fixture.hypr.active = ADDRESS
+    for _ in range(5):
+        click(stream)
+    settled(fixture, stream)
+    time.sleep(1.1)
+    scroll(stream)
+    settled(fixture, stream)
+    stream.eof()
+    status, err = stream.wait()
+    assert status == 0, err
+    assert err.splitlines() == [
+        "wayland-bridge-agent: dropped a button press: something else is at the position",
+        "wayland-bridge-agent: dropped a scroll: something else is at the position (and 4 more before it)",
+    ], err
+
+
+@test
+def a_full_standard_error_does_not_stop_the_stream(fixture):
+    theirs, ours = os.pipe()
+    os.set_blocking(ours, False)
+    try:
+        while True:
+            os.write(ours, b"x" * 4096)
+    except BlockingIOError:
+        pass
+    os.set_blocking(ours, True)
+    fixture.hypr.clients = [client(), over()]
+    stream = pointed(fixture, errors=ours)
+    fixture.hypr.active = ADDRESS
+    scroll(stream)
+    stream.key(A, True)
+    try:
+        until(lambda: (KEY_A, 1) in fixture.wayland.keys(), "the key after a dropped scroll")
+    finally:
+        os.close(theirs)
+        os.close(ours)
+
+
+@test
+def a_backlog_is_worked_through_without_waiting(fixture):
+    fixture.wayland.auto = False  # nothing else wakes the agent
+    stream = fixture.stream(allow_input=True)
+    release = packet(INPUT, stream.generation, 1, struct.pack("<BBB", 1, 4, 0))
+    stream.write(release * 100000)
+
+    def scheduled():
+        """Seconds the agent has run or waited for a CPU."""
+        with open(f"/proc/{stream.process.pid}/schedstat") as stat:
+            running, waiting = stat.read().split()[:2]
+        return (int(running) + int(waiting)) / 1e9
+
+    started = time.monotonic(), scheduled()
+    stream.resize(77, 77)
+    until(lambda: any("exact 77 77," in d for d in fixture.hypr.dispatches()), "the agent to catch up", 30)
+    # Most of what is left is time it slept with packets still to read.
+    asleep = (time.monotonic() - started[0]) - (scheduled() - started[1])
+    assert asleep < BACKLOG_LIMIT, asleep
+
+
+@test
+def a_tall_group_bar_covers(fixture):
+    # A floating group under the point, its bar reaching up over it.
+    group = client(address="0x999", at=[90, 240], size=[50, 40], floating=True, grouped=["0x999", "0x998"])
+    fixture.hypr.clients = [client(), group]
+    stream = pointed(fixture)
+    fixture.hypr.active = ADDRESS
+    scroll(stream)
+    settled(fixture, stream)
+    assert axes(fixture) == [-15.0], "21 px of bar stops short of the point"
+    fixture.hypr.options["group:groupbar:height"] = 40
+    scroll(stream)
+    settled(fixture, stream)
+    assert axes(fixture) == [-15.0]
+    fixture.hypr.options["group:groupbar:height"] = 14
+    fixture.hypr.options["group:groupbar:stacked"] = 1
+    scroll(stream)
+    settled(fixture, stream)
+    assert axes(fixture) == [-15.0]
+
+
+@test
+def a_layout_announced_after_the_buffer_is_ignored(fixture):
+    fixture.wayland.relayout = (0xFFFFFFFF, 0xFFFFFFFF, 65536)
+    stream = fixture.stream()
+    payload = stream.expect(FRAME)[3]
+    assert struct.unpack_from("<II", payload) == (96, 64) and len(payload) == 8 + 96 * 64 * 4
+    stream.eof()
+    assert stream.wait() == (0, "")
+
+
+@test
+def a_refused_copy_closes_its_buffer(fixture):
+    def descriptors():
+        return len(os.listdir(f"/proc/{stream.process.pid}/fd"))
+
+    stream = fixture.stream()
+    stream.expect(FRAME)
+    before = descriptors()
+    for _ in range(5):
+        copies = len(fixture.wayland.requests(name="copy"))
+        fixture.wayland.fail_copy = 2  # three in a row would end the stream
+        until(lambda: len(fixture.wayland.requests(name="copy")) >= copies + 4, "captures to recover")
+    # One capture may be under way, holding one of each.
+    assert descriptors() <= before + 1, (before, descriptors())
+
+
+@test
+def a_hidden_window_releases_held_input(fixture):
+    stream = fixture.stream(allow_input=True)
+    fixture.hypr.active = ADDRESS
+    holding(fixture, stream)
+    fixture.hypr.clients[0]["hidden"] = True
+    fixture.wayland.fail_capture = True
+    released(fixture)
+    stream.expect(PAUSE)
+
+
+@test
+def queued_motions_leave_frames_flowing(fixture):
+    stream = focused(fixture)
+    settled(fixture, stream)
+    fixture.hypr.delay = 0.01
+    stream.write(b"".join(packet(INPUT, stream.generation, 1, struct.pack("<BII", 0, i % 90, 6)) for i in range(200)))
+    time.sleep(0.2)
+    captures = len(fixture.wayland.requests(name="capture_toplevel"))
+    time.sleep(1)
+    taken = len(fixture.wayland.requests(name="capture_toplevel")) - captures
+    assert taken >= 6, taken
+
+
+@test
+def captures_are_no_faster_than_thirty_a_second(fixture):
+    stream = fixture.stream()
+    stream.expect(FRAME)
+    before = len(fixture.wayland.requests(name="capture_toplevel"))
+    time.sleep(1)
+    taken = len(fixture.wayland.requests(name="capture_toplevel")) - before
+    assert 15 <= taken <= 32, taken
+
+
+@test
+def the_rest_of_an_overlong_event_is_not_read_as_one(fixture):
+    stream = fixture.stream()
+    stream.expect(FRAME)
+    fixture.hypr.emit(b"x" * (1048576 + 1))
+    time.sleep(0.5)
+    fixture.hypr.emit("closewindow>>12345678")
+    fixture.hypr.emit("windowtitlev2>>12345678,After")
+    while True:
+        event = stream.next()
+        assert event is not None and event[0] != DESTROY, "the tail of a line was obeyed"
+        if event[0] == WINDOW and b"After" in event[3]:
+            break
+
+
+@test
+def the_position_is_forgotten_with_the_held_input(fixture):
+    stream = focused(fixture)
+    stream.release_all()
+    scroll(stream)
+    settled(fixture, stream)
+    assert not axes(fixture)
+    stream.button(1, True)
+    assert stream.wait() == (1, "wayland-bridge-agent: dropped a scroll: the pointer has no position yet\n"
+                                "wayland-bridge-agent: pointer position unknown before button press\n")
+
+
+@test
+def standard_streams_are_left_blocking(fixture):
+    stdin, ours = os.pipe()
+    theirs, stdout = os.pipe()
+    process = subprocess.Popen(
+        [fixture.agent, "--wayland-display", "wayland-test", "--instance", "test", "--window", ADDRESS],
+        env={"XDG_RUNTIME_DIR": fixture.runtime}, stdin=stdin, stdout=stdout,
+    )
+    try:
+        assert select.select([theirs], [], [], 5)[0] and os.read(theirs, 32), "no greeting"
+        assert not os.get_blocking(stdin) and not os.get_blocking(stdout)
+        process.send_signal(signal.SIGTERM)
+        process.wait(5)
+        assert os.get_blocking(stdin) and os.get_blocking(stdout)
+    finally:
+        process.kill()
+        for fd in (stdin, ours, theirs, stdout):
+            os.close(fd)
+
+
+@test
+def a_closed_window_releases_held_input(fixture):
+    stream = fixture.stream(allow_input=True)
+    fixture.hypr.active = ADDRESS
+    holding(fixture, stream)
+    fixture.hypr.emit("closewindow>>12345678")
+    released(fixture)
+    stream.expect(DESTROY)
+
+
+# The whole run takes well under this. A test stuck writing to an agent that has
+# stopped reading would otherwise never return.
+LIMIT = 180
+# Waiting a tick between turns, the backlog test takes several times this.
+BACKLOG_LIMIT = 0.12  # seconds asleep; a 5 ms tick every turn comes to over 0.25
+RUNNING = {}  # test name -> fixture
+
 
 def run_one(agent, function):
     started = time.monotonic()
     try:
         with Fixture(agent) as fixture:
-            function(fixture)
+            RUNNING[function.__name__] = fixture
+            try:
+                function(fixture)
+            finally:
+                RUNNING.pop(function.__name__)
         return function.__name__, None, time.monotonic() - started
     except Exception:
         return function.__name__, traceback.format_exc(), time.monotonic() - started
+
+
+def give_up():
+    """Say what is stuck, kill the agents it is stuck on and fail."""
+    print(f"FAIL: still running after {LIMIT}s: {', '.join(RUNNING) or 'no test'}", flush=True)
+    faulthandler.dump_traceback(all_threads=True)
+    for fixture in list(RUNNING.values()):
+        for stream in fixture.processes:
+            stream.process.kill()
+    os._exit(2)
 
 
 def main():
@@ -635,12 +1435,16 @@ def main():
     assert chosen, "no test matches"
     failures = 0
     started = time.monotonic()
+    watchdog = threading.Timer(LIMIT, give_up)
+    watchdog.daemon = True
+    watchdog.start()
     with ThreadPoolExecutor(3) as pool:
         for name, error, seconds in pool.map(lambda t: run_one(agent, t), chosen):
             print(f"{'FAIL' if error else 'ok  '} {name} ({seconds:.1f}s)", flush=True)
             if error:
                 failures += 1
                 print(error, flush=True)
+    watchdog.cancel()
     print(f"{len(chosen) - failures} passed, {failures} failed in {time.monotonic() - started:.1f}s")
     sys.exit(1 if failures else 0)
 

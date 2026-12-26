@@ -78,6 +78,12 @@ class Compositor:
         self.format = 1  # XRGB8888
         self.y_invert = False
         self.fail_capture = False
+        self.fail_copy = 0  # captures to refuse once the buffer is made
+        self.relayout = None  # width, height and stride announced once more, after the buffer
+        self.fail_next = 0  # refuse this many captures, then serve again
+        self.stall = False  # stop reading, as a hung compositor does
+        self.hold_sync = False  # leave wl_display.sync unanswered
+        self.held_syncs = []
         self.auto = True  # serve every capture at once; otherwise one per allow()
         self.globals = list(GLOBALS)
         self.log = []  # (interface, request, args)
@@ -97,6 +103,11 @@ class Compositor:
     def allow(self, count=1):
         with self._lock:
             self._credits += count
+
+    def drained(self):
+        """Whether everything the agent has written has been handled."""
+        with self._lock:
+            return not (self._client and select.select([self._client], [], [], 0)[0])
 
     def requests(self, interface=None, name=None):
         with self._lock:
@@ -120,6 +131,15 @@ class Compositor:
             text = message.encode() + b"\0"
             body = struct.pack("<III", 1, code, len(text)) + text + b"\0" * (-len(text) % 4)
             self._send(1, 0, body)
+
+    def answer_syncs(self):
+        with self._lock:
+            self.hold_sync = False
+            for callback in self.held_syncs:
+                self._send(callback, 0, struct.pack("<I", 0))
+                self._delete(callback)
+            self.held_syncs.clear()
+            self._flush()
 
     def disconnect(self):
         with self._lock:
@@ -150,6 +170,9 @@ class Compositor:
         self._out = bytearray()
         buffer, fds = bytearray(), []
         while not self._stop:
+            if self.stall and self._client:
+                time.sleep(0.005)
+                continue
             sockets = [self._client or self._server]
             ready, _, _ = select.select(sockets, [], [], 0.002)
             with self._lock:
@@ -206,7 +229,10 @@ class Compositor:
         assert at == len(body), f"{name} has {len(body) - at} unread bytes"
         self.log.append((interface, name, [None if k == "h" else a for k, a in zip(signature, args)]))
 
-        if name == "sync":
+        if name == "sync" and self.hold_sync:
+            self.objects[args[0]] = "wl_callback"
+            self.held_syncs.append(args[0])
+        elif name == "sync":
             self.objects[args[0]] = "wl_callback"
             self._send(args[0], 0, struct.pack("<I", 0))
             self._delete(args[0])
@@ -246,6 +272,15 @@ class Compositor:
             new, _, handle = args
             self._new(new, "hyprland_toplevel_export_frame_v1")
             self._waiting.append(new)
+        elif name == "copy" and self.relayout:
+            fd, offset, width, height, stride, _ = self.buffers[args[0]]
+            os.pwrite(fd, pattern(width, height, stride), offset)
+            self._send(obj, 0, struct.pack("<IIII", self.format, *self.relayout))
+            self._send(obj, 2, struct.pack("<I", 0))
+            self._send(obj, 3, struct.pack("<III", 0, 0, 0))
+        elif name == "copy" and self.fail_copy:
+            self.fail_copy -= 1
+            self._send(obj, 4)
         elif name == "copy":
             fd, offset, width, height, stride, _ = self.buffers[args[0]]
             os.pwrite(fd, pattern(width, height, stride), offset)
@@ -262,14 +297,21 @@ class Compositor:
         assert obj not in self.objects, f"object {obj} is still alive"
         self.objects[obj] = interface
 
+    def alive(self, interface):
+        with self._lock:
+            return sum(1 for kind in self.objects.values() if kind == interface)
+
     def _serve(self):
-        while self._waiting and (self.auto or self._credits or self.fail_capture):
+        while self._waiting and (self.auto or self._credits or self.fail_capture or self.fail_next):
             frame = self._waiting.pop(0)
             if frame not in self.objects:
                 continue
-            if not self.auto and not self.fail_capture:
+            fail = self.fail_capture or self.fail_next > 0
+            if self.fail_next:
+                self.fail_next -= 1
+            elif not self.auto and not fail:
                 self._credits -= 1
-            if self.fail_capture:
+            if fail:
                 self._send(frame, 4)
                 continue
             stride = self.width * 4 + self.stride_padding
@@ -288,6 +330,13 @@ class Hyprland:
         self.lua = False  # answer `dispatch` as Hyprland 0.55 and later do
         self.scale = 1.0
         self.replies = {}  # request -> raw reply
+        self.focus_moves = True  # whether a focus dispatch takes effect
+        self.resizes = True  # whether a resize dispatch takes effect
+        self.pointer = (0, 0)  # the cursor, moved by movecursor
+        self.options = {"input:follow_mouse": 1, "general:resize_on_border": 0}
+        self.lock = None  # where a pointer lock keeps the cursor
+        self.delay = 0  # seconds taken to answer each request
+        self.after = {}  # request prefix -> function to run once, after answering it
         self._lock = threading.Lock()
         self._listeners = []
         self._servers = []
@@ -319,6 +368,7 @@ class Hyprland:
                 stream, _ = server.accept()
             except OSError:
                 return
+            stream.settimeout(10)  # an agent that stops reading must not hang a test
             self._listeners.append(stream)
 
     def _serve(self, server):
@@ -331,36 +381,58 @@ class Hyprland:
                 request = b""
                 while chunk := stream.recv(4096):
                     request += chunk
+                text = request.decode()
+                time.sleep(self.delay)
                 try:
-                    stream.sendall(self._reply(request.decode()))
+                    stream.sendall(self._reply(text))
                 except OSError:
                     pass
+                for prefix in [p for p in self.after if p in text]:
+                    self.after.pop(prefix)()
 
     def _reply(self, request):
         with self._lock:
             self.log.append(request)
-            if request in self.replies:
-                return self.replies[request]
-            if request == "j/clients":
-                return json.dumps(self.clients, ensure_ascii=False).encode()
-            if request == "j/monitors":
-                return json.dumps([{"id": 0, "scale": self.scale}]).encode()
-            if request == "j/activewindow":
-                return json.dumps({"address": self.active} if self.active else {}).encode()
-            if not request.startswith("dispatch "):
-                return f"unknown request: {request}\n".encode()
-            command = request[len("dispatch ") :]
-            if self.lua:
-                if not command.startswith("hl."):
-                    return b'error: [string "return hl.dispatch(...)"]:1: \')\' expected\n'
-                command = from_lua(command)
-            if self.dispatch_reply == "ok":
-                if command.startswith("focuswindow address:"):
+            if request.startswith("[[BATCH]]"):
+                return b"\n\n\n".join(self._answer(part) for part in request[len("[[BATCH]]") :].split(";"))
+            return self._answer(request)
+
+    def _answer(self, request):
+        if request in self.replies:
+            return self.replies[request]
+        if request == "j/clients":
+            return json.dumps(self.clients, ensure_ascii=False).encode()
+        if request == "j/monitors":
+            return json.dumps([{"id": 0, "scale": self.scale}]).encode()
+        if request == "j/activewindow":
+            return json.dumps({"address": self.active} if self.active else {}).encode()
+        if request == "j/layers":
+            return b"{}"
+        if request == "j/cursorpos":
+            x, y = self.lock or self.pointer
+            return json.dumps({"x": x, "y": y}, indent=4).encode()
+        if request.startswith("j/getoption "):
+            name = request.split(" ", 1)[1]
+            if name not in self.options:
+                return b"no such option"
+            return json.dumps({"option": name, "int": self.options[name], "set": False}).encode()
+        if not request.startswith("dispatch "):
+            return f"unknown request: {request}\n".encode()
+        command = request[len("dispatch ") :]
+        if self.lua:
+            if not command.startswith("hl."):
+                return b'error: [string "return hl.dispatch(...)"]:1: \')\' expected\n'
+            command = from_lua(command)
+        if self.dispatch_reply == "ok":
+            if command.startswith("movecursor "):  # a locked cursor is put back: see cursorpos
+                self.pointer = tuple(int(v) for v in command.split()[1:])
+            if command.startswith("focuswindow address:"):
+                if self.focus_moves:
                     self.active = command.split(":", 1)[1]
-                elif command.startswith("resizewindowpixel exact "):
-                    width, height = command.split(" ")[2], command.split(" ")[3].split(",")[0]
-                    self.clients[0]["size"] = [int(width), int(height)]
-            return (self.dispatch_reply + "\n").encode()
+            elif command.startswith("resizewindowpixel exact ") and self.resizes:
+                width, height = command.split(" ")[2], command.split(" ")[3].split(",")[0]
+                self.clients[0]["size"] = [int(width), int(height)]
+        return (self.dispatch_reply + "\n").encode()
 
 
 def from_lua(command):
@@ -380,6 +452,7 @@ def client(**changes):
     value = {
         "address": ADDRESS, "mapped": True, "hidden": False, "at": [100, 200], "size": [96, 64],
         "title": "Fixture Window", "class": "fixture", "monitor": 0,
+        "floating": False, "workspace": {"id": 1, "name": "1"},
     }
     value.update(changes)
     return value
@@ -447,11 +520,12 @@ class Fixture:
         assert status == 0, (status, err)
         return packets(out)
 
-    def stream(self, allow_input=False, window=ADDRESS, display="wayland-test", handshake=True, read=True):
+    def stream(self, allow_input=False, window=ADDRESS, display="wayland-test", handshake=True, read=True,
+               ignoring=None, errors=subprocess.PIPE):
         args = ["--wayland-display", display, "--instance", "test", "--window", window]
         if allow_input:
             args.append("--allow-input")
-        stream = Stream(self, args, read)
+        stream = Stream(self, args, read, ignoring, errors)
         self.processes.append(stream)
         if read:
             stream.hello()
@@ -461,10 +535,15 @@ class Fixture:
 
 
 class Stream:
-    def __init__(self, fixture, args, read):
+    def __init__(self, fixture, args, read, ignoring=None, errors=subprocess.PIPE):
+        command = [fixture.agent, *args]
+        if ignoring is not None:
+            # The shell ignores the signal for the agent. A preexec_fn would run
+            # in a fork of this threaded process, which can deadlock.
+            command = ["/bin/sh", "-c", f'trap "" {int(ignoring)}; exec "$@"', "sh", *command]
         self.process = subprocess.Popen(
-            [fixture.agent, *args], env={"XDG_RUNTIME_DIR": fixture.runtime},
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            command, env={"XDG_RUNTIME_DIR": fixture.runtime},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
         )
         self.raw = bytearray()
         self.events = queue.Queue()
@@ -567,6 +646,7 @@ class Stream:
             self._reader.join(2)
         for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
             try:
-                pipe.close()
+                if pipe:
+                    pipe.close()
             except OSError:
                 pass

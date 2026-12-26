@@ -1,0 +1,297 @@
+namespace hypr
+
+// What the pointer reaches at a desktop position. Hyprland does not say, so this
+// follows its hit test over the client, monitor and layer lists. Clients are
+// listed from the bottom of the stack to the top.
+
+/// Borders and title bars take the pointer a little outside a floating window,
+/// further with `general:resize_on_border`.
+const EDGE: i64 = 8
+
+pub struct Monitor {
+    pub id: i64
+    pub name: str
+    pub x: i64
+    pub y: i64
+    /// Logical size, or 0 when the list does not say.
+    pub width: i64
+    pub height: i64
+    /// The names of the workspaces shown, empty when the list does not say.
+    pub workspace: str
+    pub special: str
+    /// The strips panels keep for themselves along the left, top, right and
+    /// bottom edges, or empty when the list does not say.
+    pub reserved: Vec<i64>
+}
+
+/// Where a layer surface takes the pointer from windows.
+@derive(Copy)
+pub struct Area {
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+}
+
+/// The text of an object member that is a string or a number, or empty.
+priv fn member_text(v: std.json.Value, key: str) -> str {
+    let .Object { keys, values } = v else { return "" }
+    for i in 0..keys.len() {
+        if keys[i] != key { continue }
+        match values[i] {
+            .Str { value } => return value.clone()
+            .Number { value } => return value.text.clone()
+            _ => return ""
+        }
+    }
+    ""
+}
+
+priv fn member_number(v: std.json.Value, key: str) -> i64 {
+    std.num.parse_i64(member_text(v, key)) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0
+    }
+}
+
+priv fn member_workspace(v: std.json.Value, key: str) -> str {
+    let .Object { keys, values } = v else { return "" }
+    for i in 0..keys.len() {
+        if keys[i] == key { return member_text(values[i], "name") }
+    }
+    ""
+}
+
+/// A monitor's `reserved` list, in logical pixels.
+priv fn member_reserved(v: std.json.Value) -> Vec<i64> {
+    let found = Vec.new<i64>()
+    let .Object { keys, values } = v else { return move found }
+    for i in 0..keys.len() {
+        if keys[i] != "reserved" { continue }
+        let .List { items } = values[i] else { continue }
+        if items.len() != 4 { continue }
+        for k in 0..4u64 {
+            let .Number { value } = items[k] else { return Vec.new<i64>() }
+            found.push(std.num.parse_i64(value.text) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return Vec.new<i64>()
+            })
+        }
+    }
+    move found
+}
+
+pub fn parse_monitors(response: [u8]) -> Vec<Monitor> {
+    let found = Vec.new<Monitor>()
+    let value = std.json.decode_value_bytes(response, 128) catch {
+        std.json.Bad { .. } => return move found
+    }
+    let .List { items } = value else { return move found }
+    for i in 0..items.len() {
+        let width = member_number(items[i], "width")
+        let height = member_number(items[i], "height")
+        if member_number(items[i], "transform") % 2 != 0 {
+            let turned = width
+            width = height
+            height = turned
+        }
+        let scale = std.num.parse_f64(member_text(items[i], "scale")) catch {
+            std.Malformed { .. } => 1.0
+        }
+        if scale >= 0.25 && scale <= 8.0 && width > 0i64 && width < 100000i64 && height > 0i64 && height < 100000i64 {
+            let percent = (scale * 100.0 + 0.5).to_u64()
+            width = unscaled(width.to_u32(), percent).to_i64()
+            height = unscaled(height.to_u32(), percent).to_i64()
+        }
+        found.push(Monitor {
+            id: member_number(items[i], "id")
+            name: member_text(items[i], "name")
+            x: member_number(items[i], "x")
+            y: member_number(items[i], "y")
+            width: width
+            height: height
+            workspace: member_workspace(items[i], "activeWorkspace")
+            special: member_workspace(items[i], "specialWorkspace")
+            reserved: member_reserved(items[i])
+        })
+    }
+    move found
+}
+
+/// Whether a window covering the whole of monitor `m` is shown on it.
+priv fn covered(m: Monitor, clients: Vec<Client>) -> bool {
+    for c in clients {
+        // Bit 2 is the mode covering the whole monitor; 1 alone is maximized.
+        if c.mapped && !c.hidden && (c.fullscreen & 2i64) != 0i64 && !c.workspace.is_empty() &&
+            (c.workspace == m.workspace || c.workspace == m.special) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn transparent(layer: std.json.Value) -> bool {
+    let alpha = std.num.parse_f64(member_text(layer, "alpha")) catch {
+        std.Malformed { .. } => 1.0
+    }
+    alpha <= 0.0
+}
+
+/// Add the parts of `layer` that are in the strips reserved on monitor `m`.
+priv fn clip(layer: Area, m: Monitor, mut found: Vec<Area>) {
+    let left = m.reserved[0]
+    let top = m.reserved[1]
+    let right = m.reserved[2]
+    let bottom = m.reserved[3]
+    let strips = [
+        Area { x: m.x, y: m.y, width: left, height: m.height }
+        Area { x: m.x, y: m.y, width: m.width, height: top }
+        Area { x: m.x + m.width - right, y: m.y, width: right, height: m.height }
+        Area { x: m.x, y: m.y + m.height - bottom, width: m.width, height: bottom }
+    ]
+    for i in 0..4u64 {
+        let x = std.num.max(layer.x, strips[i].x)
+        let y = std.num.max(layer.y, strips[i].y)
+        let width = std.num.min(layer.x + layer.width, strips[i].x + strips[i].width) - x
+        let height = std.num.min(layer.y + layer.height, strips[i].y + strips[i].height) - y
+        if width > 0i64 && height > 0i64 {
+            found.push(Area { x: x, y: y, width: width, height: height })
+        }
+    }
+}
+
+/// Where the top and overlay layers of `j/layers` take the pointer.
+///
+/// The list does not say which surfaces let the pointer through, and shells keep
+/// large invisible ones mapped. So a layer counts only inside the strips its
+/// monitor reserves, which is where panels are. A click on a popup elsewhere
+/// goes to the popup. A layer filling its monitor is left out, and so is a top
+/// layer that Hyprland has hidden under a fullscreen window, which gets no
+/// input. One mapped since the window went fullscreen is not hidden.
+pub fn parse_layers(response: [u8], monitors: Vec<Monitor>, clients: Vec<Client>) -> Vec<Area> {
+    let found = Vec.new<Area>()
+    let value = std.json.decode_value_bytes(response, 128) catch {
+        std.json.Bad { .. } => return move found
+    }
+    let .Object { keys: names, values: outputs } = value else { return move found }
+    for m in 0..names.len() {
+        let width: i64 = 0
+        let height: i64 = 0
+        let fullscreen = false
+        let on: Option<u64> = .None
+        for i in 0..monitors.len() {
+            if monitors[i].name == names[m] {
+                on = .Some(i)
+                width = monitors[i].width
+                height = monitors[i].height
+                fullscreen = covered(monitors[i], clients)
+            }
+        }
+        let .Object { keys, values } = outputs[m] else { continue }
+        for k in 0..keys.len() {
+            if keys[k] != "levels" { continue }
+            let .Object { keys: levels, values: lists } = values[k] else { continue }
+            for l in 0..levels.len() {
+                if levels[l] != "2" && levels[l] != "3" { continue }
+                let .List { items } = lists[l] else { continue }
+                for i in 0..items.len() {
+                    let area = Area {
+                        x: member_number(items[i], "x")
+                        y: member_number(items[i], "y")
+                        width: member_number(items[i], "w")
+                        height: member_number(items[i], "h")
+                    }
+                    if width > 0i64 && area.width >= width && area.height >= height { continue }
+                    if fullscreen && levels[l] == "2" && transparent(items[i]) { continue }
+                    // Without the monitor's strips, the whole layer counts.
+                    if on is .Some(at) && width > 0i64 && monitors[at].reserved.len() == 4 {
+                        clip(area, monitors[at], mut found)
+                    } else {
+                        found.push(area)
+                    }
+                }
+            }
+        }
+    }
+    move found
+}
+
+priv fn contains(x: i64, y: i64, left: i64, top: i64, width: i64, height: i64, edge: i64) -> bool {
+    let limit: i64 = 1000000
+    if left < -limit || left > limit || top < -limit || top > limit || width < 0i64 || width > limit || height < 0i64 || height > limit {
+        return false
+    }
+    x >= left - edge && x < left + width + edge && y >= top - edge && y < top + height + edge
+}
+
+priv fn special(workspace: str) -> bool {
+    workspace.starts_with("special")
+}
+
+/// Whether the client is on a workspace some monitor shows.
+priv fn shown(c: Client, monitors: Vec<Monitor>) -> bool {
+    if (c.floating && c.pinned) || c.workspace.is_empty() { return true }
+    let known = false
+    for m in monitors {
+        if m.workspace == c.workspace || m.special == c.workspace { return true }
+        if !m.workspace.is_empty() { known = true }
+    }
+    !known
+}
+
+/// The layer of the window stack a client is in.
+priv fn level(clients: Vec<Client>, at: u64) -> u32 {
+    // Hyprland tries pinned windows first, even over a special workspace.
+    if clients[at].floating && clients[at].pinned { return 16 }
+    let over: u32 = if special(clients[at].workspace) { 8 } else { 0 }
+    if clients[at].fullscreen > 0i64 { return over + 2 }
+    if !clients[at].floating { return over + 1 }
+    if clients[at].over_fullscreen { return over + 3 }
+    // Other floating windows go under a fullscreen one.
+    for c in clients {
+        if c.mapped && c.fullscreen > 0i64 && c.workspace == clients[at].workspace { return over }
+    }
+    over + 3
+}
+
+/// Whether the desktop position is on some monitor. The pointer cannot leave
+/// them: Hyprland would put it at the nearest point that is on one.
+priv fn on_a_monitor(monitors: Vec<Monitor>, x: i64, y: i64) -> bool {
+    let known = false
+    for m in monitors {
+        if m.width <= 0i64 || m.height <= 0i64 { continue }
+        if contains(x, y, m.x, m.y, m.width, m.height, 0) { return true }
+        known = true
+    }
+    !known
+}
+
+/// Whether `x, y` is within the box of `clients[own]`.
+pub fn inside(clients: Vec<Client>, own: u64, x: i64, y: i64) -> bool {
+    contains(x, y, clients[own].x, clients[own].y, clients[own].width, clients[own].height, 0)
+}
+
+/// Whether the pointer at `x, y` reaches `clients[own]`.
+pub fn under_pointer(clients: Vec<Client>, own: u64, monitors: Vec<Monitor>, layers: Vec<Area>, x: i64, y: i64) -> bool {
+    if !clients[own].is_listed() || !clients[own].accepts_input || !shown(clients[own], monitors) { return false }
+    if !on_a_monitor(monitors, x, y) { return false }
+    // A special workspace dims and blocks what is under it.
+    if !special(clients[own].workspace) && !(clients[own].floating && clients[own].pinned) {
+        for m in monitors {
+            if m.id == clients[own].monitor && !m.special.is_empty() { return false }
+        }
+    }
+    for area in layers {
+        if contains(x, y, area.x, area.y, area.width, area.height, 0) { return false }
+    }
+    let base = level(clients, own)
+    for i in 0..clients.len() {
+        if i == own || !clients[i].mapped || clients[i].hidden || !clients[i].accepts_input { continue }
+        let edge: i64 = if clients[i].floating { std.num.max(EDGE, clients[i].grab) } else { 0 }
+        // A floating group's bar is drawn above it.
+        let bar: i64 = if clients[i].floating { clients[i].bar } else { 0 }
+        if !contains(x, y, clients[i].x, clients[i].y - bar, clients[i].width, clients[i].height + bar, edge) { continue }
+        if !shown(clients[i], monitors) { continue }
+        let other = level(clients, i)
+        if other > base || (other == base && clients[i].floating && i > own) { return false }
+    }
+    true
+}

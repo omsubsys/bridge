@@ -19,7 +19,8 @@
 #define MSG_NOSIGNAL 0
 #endif
 
-// Send some of `data`, attaching `fd` to the first byte unless it is negative.
+// Send what of `data` fits without waiting, attaching `fd` to the first byte
+// unless it is negative.
 int64_t wb_send(int32_t sock, const uint8_t *data, size_t len, int32_t fd) {
     struct iovec part = {.iov_base = (void *)data, .iov_len = len};
     struct msghdr message = {.msg_iov = &part, .msg_iovlen = 1};
@@ -40,7 +41,7 @@ int64_t wb_send(int32_t sock, const uint8_t *data, size_t len, int32_t fd) {
     }
     ssize_t sent;
     do {
-        sent = sendmsg(sock, &message, MSG_NOSIGNAL);
+        sent = sendmsg(sock, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
     } while (sent < 0 && errno == EINTR);
     return sent < 0 ? -errno : sent;
 }
@@ -61,19 +62,6 @@ int32_t wb_shm(uint64_t size) {
         return -error;
     }
     return fd;
-}
-
-// Fill `out` from the start of `fd`. A short file is EIO.
-int32_t wb_read_shm(int32_t fd, uint8_t *out, size_t len) {
-    size_t done = 0;
-    while (done < len) {
-        ssize_t n = pread(fd, out + done, len - done, (off_t)done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) return -errno;
-        if (n == 0) return -EIO;
-        done += (size_t)n;
-    }
-    return 0;
 }
 
 int32_t wb_write_shm(int32_t fd, const uint8_t *data, size_t len) {

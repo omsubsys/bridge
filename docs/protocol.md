@@ -118,10 +118,19 @@ are rejected and terminate the transport.
 
 Pointer events use Hyprland's virtual pointer protocol. Motion is in
 window-local frame pixels; button 1 is left, 2 middle, 3 right, and 4/5 emit
-vertical-axis wheel events. Before a button press on an unfocused window, the
-agent focuses the selected window through Hyprland, warps the pointer to
-`window.at + local / scale`, and checks that the window is focused before sending the
-press. Keyboard events are injected only while the selected window has
+vertical-axis wheel events. A frame pixel is the window point
+`window.at + pixel * window size / frame size`; a pixel outside the frame is
+rejected. Before a button press on an unfocused window, the agent focuses the
+selected window through Hyprland, warps the pointer there, and checks that the
+window is focused before sending the press. A scroll warps the pointer without
+focusing. A press or scroll that something else would receive, such as a window
+covering this one, is dropped, as is a scroll with no pointer position yet, and
+the agent says why on standard error at most once a second. A layer surface
+counts as covering only inside the strips its monitor reserves, so a click on a
+popup elsewhere reaches the popup.
+Wheel presses that have queued with no other input between them are checked once
+and then sent one event each, in order. A
+compositor that accepts nothing for two seconds ends the transport. Keyboard events are injected only while the selected window has
 keyboard focus; pressing a key without focus releases all held input. Focus
 loss, `Pause`, hide/unmap, transport errors and EOF release keys and buttons
 held by this transport. `Input::ReleaseAll` explicitly releases them.
