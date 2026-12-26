@@ -156,13 +156,13 @@ priv fn State.dropped(mut s: State, why: str) needs { sys.Shim, std.os.Libc, std
     } else {
         "wayland-bridge-agent: dropped $why (and $more more before it)\n"
     }
-    try {
-        if sys.poll([2], [sys.POLLOUT], 0)? != 0 {
-            let _ = std.os.Libc.write(2, std.bytes.of_str(line).view_of())?
-        }
-    } catch {
-        sys.Failed { .. } => ()
-        std.os.Errno { .. } => ()
+    let _ = try say(line)
+}
+
+/// Write `line` to standard error if it can be taken without waiting.
+priv fn say(line: str) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed, std.os.Errno } {
+    if sys.poll([2], [sys.POLLOUT], 0)? != 0 {
+        let _ = std.os.Libc.write(2, std.bytes.of_str(line).view_of())?
     }
 }
 
