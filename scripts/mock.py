@@ -104,6 +104,11 @@ class Compositor:
         with self._lock:
             self._credits += count
 
+    def drained(self):
+        """Whether everything the agent has written has been handled."""
+        with self._lock:
+            return not (self._client and select.select([self._client], [], [], 0)[0])
+
     def requests(self, interface=None, name=None):
         with self._lock:
             return [

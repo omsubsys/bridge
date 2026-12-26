@@ -626,11 +626,16 @@ def hyprland_that_never_answers_times_out(fixture):
 
 
 def settled(fixture, stream):
-    """Wait until the agent has acted on every packet sent so far."""
+    """Wait until the agent has acted on every packet sent so far, and the
+    compositor has what it sent."""
     fixture.hypr.resizes = False  # these resizes are only a marker
-    size = next(MARKERS)
-    stream.resize(size, size)
-    until(lambda: any(f"exact {size} {size}," in d for d in fixture.hypr.dispatches()), "the agent to catch up")
+    # The agent writes to the compositor at the end of a turn, so the second
+    # marker is read after what came before the first has been written.
+    for _ in range(2):
+        size = next(MARKERS)
+        stream.resize(size, size)
+        until(lambda: any(f"exact {size} {size}," in d for d in fixture.hypr.dispatches()), "the agent to catch up")
+    until(fixture.wayland.drained, "the compositor to catch up")
 
 
 def acted(fixture):
@@ -1151,11 +1156,8 @@ def a_locked_pointer_still_clicks_and_scrolls_its_window(fixture):
     scroll(stream)
     click(stream)
     settled(fixture, stream)
-    found = axes(fixture), fixture.wayland.buttons(), fixture.hypr.dispatches()
-    if found[:2] != ([-15.0], fixture.wayland.buttons()) or len(found[1]) != 2:
-        stream.process.kill()
-        stream.process.wait()
-        raise AssertionError((found, stream.stderr_now(), fixture.hypr.log[-8:]))
+    assert axes(fixture) == [-15.0] and len(fixture.wayland.buttons()) == 2, (
+        axes(fixture), fixture.wayland.buttons(), fixture.hypr.dispatches())
 
 
 @test
