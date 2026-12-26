@@ -134,6 +134,8 @@ priv struct View {
     follows: bool
     /// The pointer is at the position.
     there: bool
+    /// Where the pointer is, if Hyprland told.
+    pointer: Option<(i64, i64)>
     /// Wherever the pointer is, its input reaches the window. A pointer lock
     /// keeps it from going where it is sent.
     landed: bool
@@ -187,6 +189,7 @@ priv fn State.look(s: State, h: hypr.Hyprland, x: u32, y: u32) -> Option<View> n
         focused: scene.active == .Some(s.address)
         follows: scene.follows
         there: scene.pointer == .Some((global_x, global_y))
+        pointer: scene.pointer
     })
 }
 
@@ -237,7 +240,9 @@ pub fn State.scroll(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, 
             s.dropped("a scroll: the position is outside the window")
             return
         }
-        if !moved.landed {
+        // Where the warp did not take, as under a pointer lock, Hyprland keeps
+        // the input on the focused window whatever is under the pointer.
+        if !moved.landed || (!moved.there && !moved.focused) {
             s.dropped("a scroll: the pointer is not on the window")
             return
         }
@@ -270,14 +275,19 @@ priv fn State.click(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, 
             s.dropped("a button press: something else is at the position")
             return
         }
+        // A pointer lock leaves the pointer where it was. Anywhere else, short of
+        // the position, something else moved it.
+        let held = true
         if !view.there {
+            let before = view.pointer
             h.move_cursor(view.x, view.y)?
             view = s.view(h, x, y)?
+            held = view.there || view.pointer == before
         }
         if !view.focused {
             fail sys.Failed { reason: "selected window is not focused" }
         }
-        if !view.landed {
+        if !view.landed || !held {
             s.dropped("a button press: the pointer is not on the window")
             return
         }

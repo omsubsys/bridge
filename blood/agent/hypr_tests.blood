@@ -241,6 +241,16 @@ test "reserved strips on the right and top count, and only where the layer is" {
     assert found[1].x == 950 && found[1].y == 0 && found[1].width == 50 && found[1].height == 300
 }
 
+test "every strip is placed from its monitor's own corner" {
+    let one = monitors(r#"[{"id":0,"name":"A","x":2000,"y":500,"width":1000,"height":600,"scale":1.0,"reserved":[10,20,30,40]}]"#)
+    let found = layers(r#"{"A":{"levels":{"2":[{"x":2000,"y":500,"w":999,"h":599}]}}}"#, one)
+    assert found.len() == 4
+    assert found[0].x == 2000 && found[0].y == 500 && found[0].width == 10
+    assert found[1].x == 2000 && found[1].y == 500 && found[1].height == 20
+    assert found[2].x == 2970 && found[2].y == 500 && found[2].width == 29
+    assert found[3].x == 2000 && found[3].y == 1060 && found[3].height == 39
+}
+
 test "a layer on a monitor reserving nothing covers nothing, and one not saying covers all" {
     let level = r#"{"A":{"levels":{"2":[{"x":0,"y":0,"w":100,"h":100}]}}}"#
     let none = monitors(r#"[{"id":0,"name":"A","width":1000,"height":600,"scale":1.0,"reserved":[0,0,0,0]}]"#)

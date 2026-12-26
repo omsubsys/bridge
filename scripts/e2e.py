@@ -1028,8 +1028,14 @@ def a_long_scroll_leaves_frames_and_keys_flowing(fixture):
     stream = focused(fixture)
     settled(fixture, stream)
     fixture.hypr.delay = 0.005
-    captures = len(fixture.wayland.requests(name="capture_toplevel"))
-    started = time.monotonic()
+
+    def captured():
+        return len(fixture.wayland.requests(name="capture_toplevel"))
+
+    captures, started = captured(), time.monotonic()
+    time.sleep(1)
+    idle = (captured() - captures) / (time.monotonic() - started)
+    captures, started = captured(), time.monotonic()
     for i in range(150):
         # The position is repeated with every other step, as some consumers do.
         if i % 2:
@@ -1041,10 +1047,9 @@ def a_long_scroll_leaves_frames_and_keys_flowing(fixture):
     until(lambda: (KEY_A, 1) in fixture.wayland.keys(), "the key")
     assert time.monotonic() - sent < 0.3, time.monotonic() - sent
     assert len(axes(fixture)) == 150
-    frames = len(fixture.wayland.requests(name="capture_toplevel")) - captures
-    # About 25 a second here; a loaded CI machine has managed 14, and frames that
-    # wait for the scrolling to stop come to almost none.
-    assert frames > 8 * (sent - started), (frames, sent - started)
+    # Frames that wait for the scrolling to stop come to almost none.
+    frames = (captured() - captures) / (sent - started)
+    assert frames > 0.3 * idle, (frames, idle)
 
 
 @test
@@ -1193,6 +1198,59 @@ def a_press_that_would_resize_a_neighbour_is_dropped(fixture):
     click(stream)
     settled(fixture, stream)
     assert len(fixture.wayland.buttons()) == 4
+
+
+@test
+def a_locked_pointer_keeps_a_scroll_from_an_unfocused_window(fixture):
+    # The window floats over another that is focused and holds the pointer, and
+    # Hyprland would give the scroll to that one.
+    under = client(address="0x999", at=[0, 0], size=[500, 500])
+    fixture.hypr.clients = [client(floating=True), under]
+    fixture.hypr.lock = (150, 230)
+    fixture.hypr.active = "0x999"
+    stream = pointed(fixture)
+    scroll(stream)
+    settled(fixture, stream)
+    assert not axes(fixture)
+
+
+@test
+def a_click_is_dropped_when_something_else_moved_the_pointer(fixture):
+    stream = pointed(fixture)
+    settled(fixture, stream)  # or the motion itself might move the pointer
+    fixture.hypr.active = ADDRESS
+    # Still on the window, but neither where it was sent nor where it was.
+    fixture.hypr.after["dispatch movecursor"] = lambda: setattr(fixture.hypr, "pointer", (106, 206))
+    click(stream)
+    settled(fixture, stream)
+    assert not fixture.wayland.buttons()
+
+
+@test
+def a_wide_border_is_part_of_the_grab_area(fixture):
+    # The point is 12 px right of the floating window: past the 8 px the grab
+    # area adds, and within it and the border together.
+    beside = client(address="0x999", at=[43, 190], size=[50, 40], floating=True)
+    fixture.hypr.clients = [client(), beside]
+    fixture.hypr.options.update({"general:resize_on_border": 1, "general:border_size": 10,
+                                 "general:extend_border_grab_area": 8})
+    stream = pointed(fixture)
+    fixture.hypr.active = ADDRESS
+    click(stream)
+    settled(fixture, stream)
+    assert not fixture.wayland.buttons()
+
+
+@test
+def a_dropped_key_is_reported(fixture):
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    stream.key(A, True)
+    settled(fixture, stream)
+    stream.eof()
+    status, err = stream.wait()
+    assert (status, err) == (0, "wayland-bridge-agent: dropped a key press: the window is not focused\n"), err
+    assert not fixture.wayland.keys()
 
 
 @test
