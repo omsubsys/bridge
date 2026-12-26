@@ -63,3 +63,15 @@ test "titles stay within the wire limit on character boundaries" {
     let bounded = bounded_title(std.text.repeat("窓", protocol.MAX_TEXT))
     assert bounded.len() <= protocol.MAX_TEXT && bounded.len() % 3 == 0
 }
+
+test "pause drops a frame that has not started" {
+    let out = Outbox.new(std.bytes.Bytes.new())
+    out.publish_frame(std.bytes.Bytes.zeroed(8))
+    // Taken up, with nothing written yet.
+    assert out.next().len() == 8
+    out.discard_frames()
+    assert !out.pending()
+    out.publish_frame(std.bytes.Bytes.zeroed(8))
+    out.discard_frames()
+    assert !out.pending()
+}

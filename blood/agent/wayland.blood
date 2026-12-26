@@ -303,6 +303,8 @@ priv fn Session.frame_ready(mut s: Session) needs { std.os.Libc } fails { sys.Fa
 priv fn Session.frame_event(mut s: Session, opcode: u32, body: [u8]) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     match opcode {
         0 => {
+            // The buffer is made: the frame has the layout it was made with.
+            if s.pending.memory >= 0 { return }
             s.pending.layout = pixels.Layout {
                 format: word(body, 0)?
                 width: word(body, 4)?

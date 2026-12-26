@@ -10,6 +10,8 @@ const EDGE: i64 = 8
 pub struct Monitor {
     pub id: i64
     pub name: str
+    pub x: i64
+    pub y: i64
     /// Logical size, or 0 when the list does not say.
     pub width: i64
     pub height: i64
@@ -80,6 +82,8 @@ pub fn parse_monitors(response: [u8]) -> Vec<Monitor> {
         found.push(Monitor {
             id: member_number(items[i], "id")
             name: member_text(items[i], "name")
+            x: member_number(items[i], "x")
+            y: member_number(items[i], "y")
             width: width
             height: height
             workspace: member_workspace(items[i], "activeWorkspace")
@@ -89,9 +93,30 @@ pub fn parse_monitors(response: [u8]) -> Vec<Monitor> {
     move found
 }
 
+/// Whether a window covering the whole of monitor `m` is shown on it.
+priv fn covered(m: Monitor, clients: Vec<Client>) -> bool {
+    for c in clients {
+        // Bit 2 is the mode covering the whole monitor; 1 alone is maximized.
+        if c.mapped && !c.hidden && (c.fullscreen & 2i64) != 0i64 && !c.workspace.is_empty() &&
+            (c.workspace == m.workspace || c.workspace == m.special) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn transparent(layer: std.json.Value) -> bool {
+    let alpha = std.num.parse_f64(member_text(layer, "alpha")) catch {
+        std.Malformed { .. } => 1.0
+    }
+    alpha <= 0.0
+}
+
 /// The top and overlay layers of `j/layers`. One that fills its monitor is
-/// left out: the list does not say whether it lets the pointer through.
-pub fn parse_layers(response: [u8], monitors: Vec<Monitor>) -> Vec<Area> {
+/// left out: the list does not say whether it lets the pointer through. So is a
+/// top layer that Hyprland has hidden under a fullscreen window, which gets no
+/// input. One mapped since the window went fullscreen is not hidden.
+pub fn parse_layers(response: [u8], monitors: Vec<Monitor>, clients: Vec<Client>) -> Vec<Area> {
     let found = Vec.new<Area>()
     let value = std.json.decode_value_bytes(response, 128) catch {
         std.json.Bad { .. } => return move found
@@ -100,10 +125,12 @@ pub fn parse_layers(response: [u8], monitors: Vec<Monitor>) -> Vec<Area> {
     for m in 0..names.len() {
         let width: i64 = 0
         let height: i64 = 0
+        let fullscreen = false
         for monitor in monitors {
             if monitor.name == names[m] {
                 width = monitor.width
                 height = monitor.height
+                fullscreen = covered(monitor, clients)
             }
         }
         let .Object { keys, values } = outputs[m] else { continue }
@@ -121,6 +148,7 @@ pub fn parse_layers(response: [u8], monitors: Vec<Monitor>) -> Vec<Area> {
                         height: member_number(items[i], "h")
                     }
                     if width > 0i64 && area.width >= width && area.height >= height { continue }
+                    if fullscreen && levels[l] == "2" && transparent(items[i]) { continue }
                     found.push(area)
                 }
             }
@@ -154,8 +182,9 @@ priv fn shown(c: Client, monitors: Vec<Monitor>) -> bool {
 
 /// The layer of the window stack a client is in.
 priv fn level(clients: Vec<Client>, at: u64) -> u32 {
+    // Hyprland tries pinned windows first, even over a special workspace.
+    if clients[at].floating && clients[at].pinned { return 16 }
     let over: u32 = if special(clients[at].workspace) { 8 } else { 0 }
-    if clients[at].floating && clients[at].pinned { return over + 4 }
     if clients[at].fullscreen > 0i64 { return over + 2 }
     if !clients[at].floating { return over + 1 }
     if clients[at].over_fullscreen { return over + 3 }
@@ -166,9 +195,22 @@ priv fn level(clients: Vec<Client>, at: u64) -> u32 {
     over + 3
 }
 
+/// Whether the desktop position is on some monitor. The pointer cannot leave
+/// them: Hyprland would put it at the nearest point that is on one.
+priv fn on_a_monitor(monitors: Vec<Monitor>, x: i64, y: i64) -> bool {
+    let known = false
+    for m in monitors {
+        if m.width <= 0i64 || m.height <= 0i64 { continue }
+        if contains(x, y, m.x, m.y, m.width, m.height, 0) { return true }
+        known = true
+    }
+    !known
+}
+
 /// Whether the pointer at `x, y` reaches `clients[own]`.
 pub fn under_pointer(clients: Vec<Client>, own: u64, monitors: Vec<Monitor>, layers: Vec<Area>, x: i64, y: i64) -> bool {
     if !clients[own].is_listed() || !clients[own].accepts_input || !shown(clients[own], monitors) { return false }
+    if !on_a_monitor(monitors, x, y) { return false }
     // A special workspace dims and blocks what is under it.
     if !special(clients[own].workspace) && !(clients[own].floating && clients[own].pinned) {
         for m in monitors {
@@ -182,7 +224,9 @@ pub fn under_pointer(clients: Vec<Client>, own: u64, monitors: Vec<Monitor>, lay
     for i in 0..clients.len() {
         if i == own || !clients[i].mapped || clients[i].hidden || !clients[i].accepts_input { continue }
         let edge: i64 = if clients[i].floating { EDGE } else { 0 }
-        if !contains(x, y, clients[i].x, clients[i].y, clients[i].width, clients[i].height, edge) { continue }
+        // A floating group's bar is drawn above it.
+        let bar: i64 = if clients[i].floating { clients[i].bar } else { 0 }
+        if !contains(x, y, clients[i].x, clients[i].y - bar, clients[i].width, clients[i].height + bar, edge) { continue }
         if !shown(clients[i], monitors) { continue }
         let other = level(clients, i)
         if other > base || (other == base && clients[i].floating && i > own) { return false }

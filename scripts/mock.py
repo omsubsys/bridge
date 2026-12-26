@@ -78,6 +78,8 @@ class Compositor:
         self.format = 1  # XRGB8888
         self.y_invert = False
         self.fail_capture = False
+        self.fail_copy = 0  # captures to refuse once the buffer is made
+        self.relayout = None  # width, height and stride announced once more, after the buffer
         self.fail_next = 0  # refuse this many captures, then serve again
         self.stall = False  # stop reading, as a hung compositor does
         self.hold_sync = False  # leave wl_display.sync unanswered
@@ -265,6 +267,15 @@ class Compositor:
             new, _, handle = args
             self._new(new, "hyprland_toplevel_export_frame_v1")
             self._waiting.append(new)
+        elif name == "copy" and self.relayout:
+            fd, offset, width, height, stride, _ = self.buffers[args[0]]
+            os.pwrite(fd, pattern(width, height, stride), offset)
+            self._send(obj, 0, struct.pack("<IIII", self.format, *self.relayout))
+            self._send(obj, 2, struct.pack("<I", 0))
+            self._send(obj, 3, struct.pack("<III", 0, 0, 0))
+        elif name == "copy" and self.fail_copy:
+            self.fail_copy -= 1
+            self._send(obj, 4)
         elif name == "copy":
             fd, offset, width, height, stride, _ = self.buffers[args[0]]
             os.pwrite(fd, pattern(width, height, stride), offset)
@@ -316,6 +327,9 @@ class Hyprland:
         self.replies = {}  # request -> raw reply
         self.focus_moves = True  # whether a focus dispatch takes effect
         self.resizes = True  # whether a resize dispatch takes effect
+        self.pointer = (0, 0)  # the cursor, moved by movecursor
+        self.options = {"input:follow_mouse": 1}
+        self.delay = 0  # seconds taken to answer each request
         self.after = {}  # request prefix -> function to run once, after answering it
         self._lock = threading.Lock()
         self._listeners = []
@@ -361,39 +375,56 @@ class Hyprland:
                 while chunk := stream.recv(4096):
                     request += chunk
                 text = request.decode()
+                time.sleep(self.delay)
                 try:
                     stream.sendall(self._reply(text))
                 except OSError:
                     pass
-                for prefix in [p for p in self.after if text.startswith(p)]:
+                for prefix in [p for p in self.after if p in text]:
                     self.after.pop(prefix)()
 
     def _reply(self, request):
         with self._lock:
             self.log.append(request)
-            if request in self.replies:
-                return self.replies[request]
-            if request == "j/clients":
-                return json.dumps(self.clients, ensure_ascii=False).encode()
-            if request == "j/monitors":
-                return json.dumps([{"id": 0, "scale": self.scale}]).encode()
-            if request == "j/activewindow":
-                return json.dumps({"address": self.active} if self.active else {}).encode()
-            if not request.startswith("dispatch "):
-                return f"unknown request: {request}\n".encode()
-            command = request[len("dispatch ") :]
-            if self.lua:
-                if not command.startswith("hl."):
-                    return b'error: [string "return hl.dispatch(...)"]:1: \')\' expected\n'
-                command = from_lua(command)
-            if self.dispatch_reply == "ok":
-                if command.startswith("focuswindow address:"):
-                    if self.focus_moves:
-                        self.active = command.split(":", 1)[1]
-                elif command.startswith("resizewindowpixel exact ") and self.resizes:
-                    width, height = command.split(" ")[2], command.split(" ")[3].split(",")[0]
-                    self.clients[0]["size"] = [int(width), int(height)]
-            return (self.dispatch_reply + "\n").encode()
+            if request.startswith("[[BATCH]]"):
+                return b"\n\n\n".join(self._answer(part) for part in request[len("[[BATCH]]") :].split(";"))
+            return self._answer(request)
+
+    def _answer(self, request):
+        if request in self.replies:
+            return self.replies[request]
+        if request == "j/clients":
+            return json.dumps(self.clients, ensure_ascii=False).encode()
+        if request == "j/monitors":
+            return json.dumps([{"id": 0, "scale": self.scale}]).encode()
+        if request == "j/activewindow":
+            return json.dumps({"address": self.active} if self.active else {}).encode()
+        if request == "j/layers":
+            return b"{}"
+        if request == "j/cursorpos":
+            return json.dumps({"x": self.pointer[0], "y": self.pointer[1]}, indent=4).encode()
+        if request.startswith("j/getoption "):
+            name = request.split(" ", 1)[1]
+            if name not in self.options:
+                return b"no such option"
+            return json.dumps({"option": name, "int": self.options[name], "set": False}).encode()
+        if not request.startswith("dispatch "):
+            return f"unknown request: {request}\n".encode()
+        command = request[len("dispatch ") :]
+        if self.lua:
+            if not command.startswith("hl."):
+                return b'error: [string "return hl.dispatch(...)"]:1: \')\' expected\n'
+            command = from_lua(command)
+        if self.dispatch_reply == "ok":
+            if command.startswith("movecursor "):
+                self.pointer = tuple(int(v) for v in command.split()[1:])
+            if command.startswith("focuswindow address:"):
+                if self.focus_moves:
+                    self.active = command.split(":", 1)[1]
+            elif command.startswith("resizewindowpixel exact ") and self.resizes:
+                width, height = command.split(" ")[2], command.split(" ")[3].split(",")[0]
+                self.clients[0]["size"] = [int(width), int(height)]
+        return (self.dispatch_reply + "\n").encode()
 
 
 def from_lua(command):
