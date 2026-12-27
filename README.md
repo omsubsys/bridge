@@ -8,7 +8,7 @@ consumer.
 The v1 framing and message set are wire-compatible with `x11-bridge` protocol
 v1 (see [protocol.md](docs/protocol.md)). The protocol library, with catalogue
 reading, capability negotiation, validated events and separate read and control
-handles, is the Blood package `blood/protocol` in
+handles, is the Blood package `src/protocol` in
 [x11-bridge](https://github.com/omsubsys/x11-bridge). Consumers use that package;
 this repository depends on it too.
 

@@ -1,7 +1,7 @@
 # wayland-bridge protocol v1
 
 A bounded, versioned protocol for a selected Hyprland Wayland window streamed
-over stdin/stdout. The Blood package `blood/protocol` in `x11-bridge`
+over stdin/stdout. The Blood package `src/protocol` in `x11-bridge`
 implements it. The framing and
 message set are wire-compatible with `x11-bridge` protocol v1, so an existing
 v1 consumer can read a Wayland catalogue and stream frames. Native rendering,

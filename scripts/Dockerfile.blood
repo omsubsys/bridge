@@ -26,7 +26,7 @@ RUN commit=$(sed -n 's/^ *commit: "\([0-9a-f]*\)"$/\1/p' src/package.lock) \
     && git init -q /tmp/x11-bridge \
     && git -C /tmp/x11-bridge fetch -q --depth 1 https://github.com/omsubsys/x11-bridge "$commit" \
     && git -C /tmp/x11-bridge checkout -q FETCH_HEAD \
-    && cd /tmp/x11-bridge/blood/protocol && blood test --release && blood check
+    && cd /tmp/x11-bridge/src/protocol && blood test --release && blood check
 RUN cd src \
     && blood pkg fetch \
     && blood test --release && blood check && blood lint \

@@ -5,7 +5,7 @@ Package {
     deps: [
         // The bridge wire protocol is shared with x11-bridge. package.lock
         // records the content hash, so a changed dependency fails the build.
-        Dep { name: "protocol", source: .Git { url: "https://github.com/omsubsys/x11-bridge", rev: "6229fa988dc863e9382152a9c159dced6c82fef0", path: "blood/protocol" } }
+        Dep { name: "protocol", source: .Git { url: "https://github.com/omsubsys/x11-bridge", rev: "2a4d7bc10827131cf4ac078919253bf2cbfa27ec", path: "src/protocol" } }
     ]
     ffi: Ffi {
         symbols: ["wb_*"]
