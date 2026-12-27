@@ -101,6 +101,12 @@ pub fn framing_error(data: [u8]) -> str {
     "invalid message payload"
 }
 
+/// `pixels` as the width or height of a Window message.
+pub fn side(pixels: u32) -> protocol.Side fails { sys.Failed } {
+    let .Some(valid) = protocol.Side.check(pixels) else { fail refused("invalid message payload") }
+    valid
+}
+
 /// Output to a consumer that may be slow. At most one update waits behind the
 /// one being written, and a newer one replaces it.
 pub struct Outbox {

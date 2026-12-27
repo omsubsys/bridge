@@ -454,7 +454,7 @@ def rejected_consumer_packets_end_the_stream_and_release_input(fixture):
         (lambda s: (s.write(header[:20]), s.eof()), "failed to fill whole buffer"),
         (lambda s: s.key(0x41, True), "keysym has no level-zero keycode"),
         (lambda s: s.key(0, True), "invalid keysym"),
-        (lambda s: s.button(6, True), "only core buttons 1 through 5 are supported"),
+        (lambda s: s.button(6, True), "invalid message payload"),
         (lambda s: s.motion(96, 0), "pointer outside window"),
         (lambda s: s.motion(0, 64), "pointer outside window"),
     ]
