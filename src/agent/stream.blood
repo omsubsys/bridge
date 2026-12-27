@@ -26,7 +26,7 @@ priv struct Stream {
     out: transport.Outbox
     inbox: std.bytes.Bytes
     /// Wheel steps received and not yet sent on, buttons 4 and 5.
-    wheel: Vec<u8>
+    wheel: Vec<protocol.Button>
     /// Whole packets are waiting in `inbox`.
     backlog: bool
     eof: bool
@@ -106,7 +106,7 @@ priv fn Stream.perform(mut s: Stream, command: transport.Command) -> bool needs 
 priv fn Stream.scroll(mut s: Stream) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     if s.wheel.is_empty() { return }
     // Only a consumer offered input can have sent any.
-    let wheel = std.mem.replace(mut s.wheel, Vec.new<u8>())
+    let wheel = std.mem.replace(mut s.wheel, Vec.new<protocol.Button>())
     try { s.input.scroll(mut s.hyprland, mut s.wayland, wheel)? } catch {
         sys.Failed { reason } => {
             s.abandon_input()
@@ -299,7 +299,7 @@ priv fn Stream.publish_frame(mut s: Stream, frame: wayland.Frame) needs { sys.Sh
     let update = std.bytes.Bytes.new()
     // Room for both headers and the longest title.
     update.reserve(size + protocol.MAX_TEXT + 80)
-    let window = protocol.Message.Window { width: frame.width, height: frame.height, title: s.title.clone() }
+    let window = protocol.Message.Window { width: transport.side(frame.width)?, height: transport.side(frame.height)?, title: s.title.clone() }
     transport.encode(s.consumer.generation, transport.WINDOW, window, mut update)?
     let header = protocol.Header { kind: 4, size: (size + 8).to_u32(), generation: s.consumer.generation, window: transport.WINDOW }
     let .Some(head) = protocol.encode(header) else {
@@ -417,7 +417,7 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, gene
         consumer: transport.Consumer.new(generation, offered)
         out: transport.Outbox.new(hello)
         inbox: std.bytes.Bytes.new()
-        wheel: Vec.new<u8>()
+        wheel: Vec.new<protocol.Button>()
         backlog: false
         eof: false
         address: address

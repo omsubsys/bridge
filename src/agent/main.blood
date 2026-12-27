@@ -113,8 +113,8 @@ priv fn catalogue(clients: Vec<hypr.Client>, generation: u64) -> std.bytes.Bytes
         if seen.contains(id) { continue }
         seen.push(id)
         let message = protocol.Message.Window {
-            width: clients[index].pixel_width()?
-            height: clients[index].pixel_height()?
+            width: transport.side(clients[index].pixel_width()?)?
+            height: transport.side(clients[index].pixel_height()?)?
             title: transport.bounded_title(clients[index].title.clone())
         }
         transport.encode(generation, id.to_u64(), message, mut out)?
