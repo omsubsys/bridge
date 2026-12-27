@@ -4,7 +4,7 @@ The Blood workspace contains the SEAM v1 protocol and a Linux X11 agent.
 The agent lists windows on an authenticated local display and streams one
 window, with opt-in input, resize and plain-text clipboard. It can also launch
 installed applications and stream their windows.
-Keep existing deployments pinned until the [streaming requirements](HANDOFF.md)
+Keep existing deployments pinned until the [streaming requirements](#streaming)
 pass and release publishing resumes.
 
 ## Test and build
@@ -39,6 +39,55 @@ extensions. Add `--allow-input` to accept keys, clicks and resize requests;
 this also needs XTEST.
 Plain-text clipboard sharing is offered too when the server has XFIXES.
 
+## Streaming
+
+The agent sends Hello with a fresh random generation and window identity 0. The
+consumer replies with the same generation and a supported set of capabilities,
+including capture. The window then has identity 1, whatever its XID.
+Generations and subscriptions are never reused.
+
+Each update is a Window followed by a full Frame. Unmapping sends Pause, and a
+later Window and Frame resume. Destroying the window ends the subscription, and
+EOF ends the transport; applications keep running. A consumer Pause stops
+capture, and Resume asks for a new frame. A malformed message, stale identity,
+unsupported direction or rejected input ends the transport. Text is limited to
+4096 bytes, packets to 32 MiB and consumer payloads to 1 MiB. Clipboard text is
+UTF-8 of up to 1 MiB, with no images, rich text or INCR transfers. Text from the
+consumer makes the agent own the X11 `CLIPBOARD` selection, and text another X11
+client copies is sent to the consumer.
+
+### Input limitations
+
+XTEST input is global, so **do not allow input while the desktop may be
+locked**. Keyboard input, and any input on a `--window` stream, needs focus on
+the selected window or one of its children. Before moving the pointer or pressing
+a button, the agent checks that the window is on top at that point. It accepts
+level-zero keysyms with explicit modifiers and buttons 1 to 5. A key or button
+already held elsewhere is not adopted: its press is ignored. Held input is
+released on pause, unmap, focus loss, protocol failure and EOF. Physical input,
+grabs by other applications, keyboard layouts and compositor policies still
+affect delivery.
+
+A keyboard grab by another client leaves the focus where it was, so injected
+keys go to the grabbing client: a screen locker, a launcher such as rofi, or a
+window manager. The agent releases held keys when a grab starts, but keeps held
+buttons, and does not reject later input. It cannot tell such a grab from the
+application's own: a GTK context menu and another client's override-redirect
+window can produce the same FocusOut (mode Grab, detail NonlinearVirtual), and
+X11 has no request that names the holder. A probe grab fails in both cases, and
+when it succeeds it sends focus events to the application.
+
+If the agent is killed or the X server fails, input cleanup is not guaranteed.
+What a killed agent held stays down, and a held key goes on repeating, until the
+next agent that allows input starts. That agent releases it and restores the
+repeat, even if a person at the desktop is holding the key then, until they
+press it again. For this, a root window property names each keycode only while
+it is held. Keycodes are never logged. A server that ran an agent without these
+records keeps what that one left until the X server restarts. Under XWayland the
+first agent that allows input also leaves `_SEAM_FIRST_KEY` on the root window,
+which tells any client that such an agent has run since the X server started,
+but nothing about what was typed.
+
 ## Desktop applications
 
 `--desktop` operations use `DISPLAY`. When it is unset, as in most SSH logins,
@@ -70,7 +119,7 @@ its FUSE mount, which needs a kernel that reports `fuse_connection` in `fdinfo`.
 
 ## Releases
 
-Push a tag that matches the version in `blood/agent/package.blood`, such as
+Push a tag that matches the version in `src/agent/package.blood`, such as
 `v0.1.0`, on a commit that is on `main`. A suffix, as in `v0.1.0-rc.1`, makes a
 pre-release. The Release workflow runs the end-to-end tests on ARM64 and x86-64,
 then publishes:
@@ -87,6 +136,6 @@ Running the workflow by hand builds and tests without publishing.
 
 ## Protocol
 
-Run `cd blood/protocol && blood test --release` with Blood 0.0.23.
+Run `cd src/protocol && blood test --release` with Blood 0.0.23.
 The tests decode and re-encode all 25 messages in the frozen
 `tests/fixtures/seam_v1.bin` corpus and check session behaviour.
