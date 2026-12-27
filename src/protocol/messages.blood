@@ -8,10 +8,16 @@ pub const MAX_TEXT: u64 = 4096
 /// Plain-text clipboard limit, in UTF-8 bytes.
 pub const MAX_CLIPBOARD: u64 = 1048576
 
+/// A core button: 1 left, 2 middle, 3 right, 4 and 5 the wheel.
+pub type Button = u8 where self >= 1 && self <= 5
+
+/// The width or height of a window, in pixels.
+pub type Side = u32 where self >= 1 && self <= 16384
+
 @derive(Copy, Eq)
 pub enum Input {
     Motion { x: u32, y: u32 }
-    Button { button: u8, pressed: bool }
+    Button { button: Button, pressed: bool }
     Key { keysym: u32, pressed: bool }
     ReleaseAll
 }
@@ -19,10 +25,10 @@ pub enum Input {
 @derive(Eq)
 pub enum Message {
     Hello { capabilities: u32 }
-    Window { width: u32, height: u32, title: str }
+    Window { width: Side, height: Side, title: str }
     Destroy
     Frame { width: u32, height: u32, rgba: Vec<u8> }
-    Resize { width: u32, height: u32 }
+    Resize { width: Side, height: Side }
     Input(Input)
     Pause
     Resume
@@ -37,12 +43,15 @@ priv fn utf8(data: [u8]) -> str fails { Error } {
     }
 }
 
-priv fn dimensions(data: [u8]) -> (u32, u32) fails { Error } {
+/// `value` as a side, when it is one.
+pub fn side(value: u32) -> Side fails { Error } {
+    let .Some(valid) = Side.check(value) else { fail .Invalid }
+    valid
+}
+
+priv fn dimensions(data: [u8]) -> (Side, Side) fails { Error } {
     if data.len() < 8 { fail .Invalid }
-    let w = data.load_u32_le(0)
-    let h = data.load_u32_le(4)
-    if w == 0 || h == 0 || w > 16384 || h > 16384 { fail .Invalid }
-    (w, h)
+    (side(data.load_u32_le(0))?, side(data.load_u32_le(4))?)
 }
 
 priv fn decode_input(data: [u8]) -> Input fails { Error } {
@@ -53,10 +62,9 @@ priv fn decode_input(data: [u8]) -> Input fails { Error } {
             .Motion { x: data.load_u32_le(1), y: data.load_u32_le(5) }
         }
         1 => {
-            if data.len() != 3 || data[1] < 1 || data[1] > 7 || data[2] > 1 {
-                fail .Invalid
-            }
-            .Button { button: data[1], pressed: data[2] == 1 }
+            if data.len() != 3 || data[2] > 1 { fail .Invalid }
+            let .Some(button) = Button.check(data[1]) else { fail .Invalid }
+            .Button { button: button, pressed: data[2] == 1 }
         }
         2 => {
             if data.len() != 6 || data[1] > 1 { fail .Invalid }
@@ -154,7 +162,8 @@ pub fn Message.packet(move m: Message, generation: u64, window: u64) -> Packet f
                 }
                 .Button { button, pressed } => {
                     payload.push(1u8)
-                    payload.push(button)
+                    let number: u8 = button
+                    payload.push(number)
                     payload.push(if pressed { 1u8 } else { 0u8 })
                 }
                 .Key { keysym, pressed } => {

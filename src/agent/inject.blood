@@ -61,7 +61,7 @@ pub struct Injector {
     priv owner: u32
     priv names: x11.Names
     priv keys: Vec<Held>
-    priv buttons: Vec<u8>
+    priv buttons: Vec<protocol.Button>
     /// The last motion pointed off screen, so the pointer is not where the
     /// consumer thinks it is and a press would land somewhere else.
     priv astray: bool
@@ -77,7 +77,7 @@ pub struct Injector {
 
 /// An injector for view-only streams. It never holds anything.
 pub fn disabled(window: u32) -> Injector {
-    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, xwayland: false, owner: 0, names: x11.no_names(), keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0, quiet_until: 0 }
+    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, xwayland: false, owner: 0, names: x11.no_names(), keys: Vec.new<Held>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0, quiet_until: 0 }
 }
 
 pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs { std.sys.Env, std.os.Libc } fails { x11.Unavailable } {
@@ -88,7 +88,7 @@ pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs {
     let names = x11.recover_input(mut d, xtest, owner)?
     let xwayland = x11.is_xwayland(mut d)
     if xwayland { x11.spend_first_key(mut d, xtest)? }
-    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: xwayland, owner: owner, names: names, keys: Vec.new<Held>(), buttons: Vec.new<u8>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0 }
+    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: xwayland, owner: owner, names: names, keys: Vec.new<Held>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0 }
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
@@ -468,10 +468,7 @@ priv fn Injector.key(mut i: Injector, mut d: x11.Display, keysym: u32, pressed: 
     }
 }
 
-priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry, button: u8, pressed: bool) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
-    if button < 1 || button > 5 {
-        fail x11.Unavailable {}
-    }
+priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry, button: protocol.Button, pressed: bool) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
     let found: Option<u64> = .None
     for n in 0..i.buttons.len() {
         if i.buttons[n] == button { found = .Some(n) }

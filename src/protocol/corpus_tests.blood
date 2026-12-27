@@ -25,7 +25,6 @@ priv fn expected_corpus() -> Vec<(u64, u64, Message)> {
         (7, 1, .Input(.Motion { x: 12, y: 34 }))
         (7, 1, .Input(.Key { keysym: 0xff0d, pressed: true }))
         (7, 1, .Input(.Button { button: 1, pressed: false }))
-        (7, 1, .Input(.Button { button: 7, pressed: true }))
         (7, 1, .Input(.ReleaseAll))
         (0xffffffffffffffff, 0xffffffffffffffff, .Pause)
     ]
@@ -41,6 +40,18 @@ test "wire corpus matches the Rust codec byte for byte" {
             let .Ready { packet, consumed } = scan(data.view_of()[at..], true, MAX_PAYLOAD)? else {
                 assert false
                 return
+            }
+            // The original codec also took buttons 6 and 7, which no agent did.
+            if packet.kind is .Input && packet.payload == [1u8, 7, 1] {
+                assert decode_rejects(packet)
+                at += consumed
+                count += 1
+                let .Ready { packet: following, consumed: size } = scan(data.view_of()[at..], true, MAX_PAYLOAD)? else {
+                    assert false
+                    return
+                }
+                packet = following
+                consumed = size
             }
             assert packet.generation == item.0
             assert packet.window == item.1
