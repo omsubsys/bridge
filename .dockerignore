@@ -4,7 +4,7 @@
 !scripts/clang-static
 !scripts/mock.py
 !scripts/e2e.py
-!blood/
-!blood/**
-blood/**/.blood/
-blood/**/.blood/**
+!src/
+!src/**
+src/**/.blood/
+src/**/.blood/**

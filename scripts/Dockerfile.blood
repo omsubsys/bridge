@@ -19,15 +19,15 @@ RUN case "$TARGETARCH" in \
 ENV PATH=/opt/blood:$PATH BLOOD_CC=/work/scripts/clang-static BLOOD_CPU=generic
 WORKDIR /work
 COPY scripts ./scripts
-COPY blood ./blood
+COPY src ./src
 # The wire protocol lives in x11-bridge. Run its tests at the locked commit.
-RUN commit=$(sed -n 's/^ *commit: "\([0-9a-f]*\)"$/\1/p' blood/package.lock) \
+RUN commit=$(sed -n 's/^ *commit: "\([0-9a-f]*\)"$/\1/p' src/package.lock) \
     && test ${#commit} -eq 40 \
     && git init -q /tmp/x11-bridge \
     && git -C /tmp/x11-bridge fetch -q --depth 1 https://github.com/omsubsys/x11-bridge "$commit" \
     && git -C /tmp/x11-bridge checkout -q FETCH_HEAD \
     && cd /tmp/x11-bridge/blood/protocol && blood test --release && blood check
-RUN cd blood \
+RUN cd src \
     && blood pkg fetch \
     && blood test --release && blood check && blood lint \
     && blood build agent.main -o /usr/local/bin/wayland-bridge-agent \

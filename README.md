@@ -41,7 +41,7 @@ x86-64 or ARM64; CI builds both and keeps them as workflow artifacts, and a `v*`
 tag publishes them as a release.
 
 ```sh
-cd blood
+cd src
 blood pkg fetch
 blood test --release && blood check && blood lint
 BLOOD_CPU=generic blood build agent.main -o ../wayland-bridge-agent
