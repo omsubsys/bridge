@@ -4,10 +4,10 @@
 !scripts/clang-static
 !scripts/blood-tests.py
 !scripts/test-blood-e2e.sh
-!blood/
-!blood/**
-blood/**/.blood/
-blood/**/.blood/**
+!src/
+!src/**
+src/**/.blood/
+src/**/.blood/**
 !tests/
 !tests/fixtures/
 !tests/fixtures/**

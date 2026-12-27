@@ -20,10 +20,10 @@ RUN case "$TARGETARCH" in \
 ENV PATH=/opt/blood:$PATH BLOOD_CC=/work/scripts/clang-static BLOOD_CPU=generic
 WORKDIR /work
 COPY scripts/clang-static scripts/blood-tests.py ./scripts/
-COPY blood ./blood
+COPY src ./src
 COPY tests/fixtures ./tests/fixtures
-RUN cd blood/protocol && blood test --release && blood check && blood lint
-RUN cd blood/agent \
+RUN cd src/protocol && blood test --release && blood check && blood lint
+RUN cd src/agent \
     && blood test --release && blood check && blood lint \
     && blood build agent.main -o /usr/local/bin/x11-bridge-agent \
     && readelf -lW /usr/local/bin/x11-bridge-agent > /tmp/program-headers \

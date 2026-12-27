@@ -11,15 +11,15 @@ git init -q --bare "$root/remote"
 git init -q -b main "$root/work"
 cd "$root/work"
 git remote add origin "$root/remote"
-mkdir -p blood/agent
-printf 'Package {\n    name: "agent"\n    version: "1.2.0"\n}\n' > blood/agent/package.blood
+mkdir -p src/agent
+printf 'Package {\n    name: "agent"\n    version: "1.2.0"\n}\n' > src/agent/package.blood
 git add .
 git commit -qm first
 first=$(git rev-parse HEAD)
 git commit -qm second --allow-empty
 second=$(git rev-parse HEAD)
-sed 's/1\.2\.0/1.3.0-rc.1/' blood/agent/package.blood > package
-mv package blood/agent/package.blood
+sed 's/1\.2\.0/1.3.0-rc.1/' src/agent/package.blood > package
+mv package src/agent/package.blood
 git commit -qam third
 third=$(git rev-parse HEAD)
 git checkout -q -b side "$second"

@@ -10,7 +10,7 @@ fail() {
     exit 1
 }
 
-version=$(git show "$commit:blood/agent/package.blood" | sed -n 's/^    version: "\(.*\)"$/\1/p')
+version=$(git show "$commit:src/agent/package.blood" | sed -n 's/^    version: "\(.*\)"$/\1/p')
 [ -n "$version" ] || fail "cannot read the agent version"
 case "$tag" in
     "v$version" | "v$version"-?*) ;;
