@@ -61,7 +61,7 @@ priv enum Command {
     FetchClipboard
     Copy(str)
     Release
-    Resize { width: u32, height: u32 }
+    Resize { width: protocol.Side, height: protocol.Side }
     Inject(protocol.Input)
 }
 
@@ -364,7 +364,7 @@ priv fn Session.queue_frame(mut s: Session, mut d: x11.Display, capture: x11.Cap
         .TooLarge => return .TooLarge
         .Raced => return .Raced
     }
-    s.send(protocol.Message.Window { width: view.width, height: view.height, title: bounded_title(title) })?
+    s.send(protocol.Message.Window { width: protocol.side(view.width)?, height: protocol.side(view.height)?, title: bounded_title(title) })?
     protocol.write_frame_start(mut s.out, s.generation, WINDOW, view.width, view.height)?
     x11.shoot(mut d, capture, view, mut s.out)?
 }

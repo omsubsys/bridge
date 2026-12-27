@@ -82,6 +82,7 @@ test "rejects malformed input" {
     let payloads: Vec<Vec<u8>> = [
         []
         [1u8, 0, 1]
+        [1u8, 6, 1]
         [1u8, 1, 2]
         [3u8, 0]
         [2u8, 1]
@@ -107,4 +108,14 @@ test "rejects invalid dimensions and frame lengths" {
     payload.push_u32_le(1)
     payload.push_bytes([0u8, 0, 0, 0])
     assert decode_rejects(Packet { kind: .Frame, generation: 1, window: 1, payload: payload })
+}
+
+test "accepts every button and the largest side" {
+    for button in 1u8..6u8 {
+        let packet = Packet { kind: .Input, generation: 1, window: 1, payload: [1u8, button, 1] }
+        let .Input(.Button { button: read, .. }) = Message.decode(packet)? else { assert false; return }
+        assert read == button
+    }
+    assert side(1)? == 1 && side(16384)? == 16384
+    assert (try side(0)).is_err() && (try side(16385)).is_err()
 }

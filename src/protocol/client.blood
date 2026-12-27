@@ -75,7 +75,7 @@ pub struct Session {
     priv alive: bool
     priv paused: bool
     priv visible: bool
-    priv size: Option<(u32, u32)>
+    priv size: Option<(Side, Side)>
 }
 
 /// Negotiate optional controls while retaining compatibility with older agents.
@@ -178,7 +178,8 @@ priv fn receive(mut s: Session) -> Option<Event> fails { Error } {
                 return .Some(.Window(WindowInfo { id: 1, width: width, height: height, title: title }))
             }
             .Frame { width, height, rgba } => {
-                if s.size != .Some((width, height)) { fail .Invalid }
+                let .Some((w, h)) = s.size else { fail .Invalid }
+                if width != w || height != h { fail .Invalid }
                 if s.paused { continue }
                 s.visible = true
                 return .Some(.Frame { width: width, height: height, rgba: rgba })
@@ -209,19 +210,16 @@ pub fn Session.input(mut s: Session, move input: Input) fails { Error } {
                 let .Some((w, h)) = s.size else { fail .Invalid }
                 if x >= w || y >= h { fail .Invalid }
             }
-            .Button { button, .. } => {
-                if button < 1 || button > 5 { fail .Invalid }
-            }
             .Key { keysym, .. } => {
                 if keysym == 0 { fail .Invalid }
             }
-            .ReleaseAll => ()
+            .Button { .. } | .ReleaseAll => ()
         }
     }
     send(mut s, .Input(input))?
 }
 
-pub fn Session.resize(mut s: Session, width: u32, height: u32) fails { Error } {
+pub fn Session.resize(mut s: Session, width: Side, height: Side) fails { Error } {
     if s.capabilities & CAP_RESIZE == 0 { fail .Unsupported }
     send(mut s, .Resize { width: width, height: height })?
 }

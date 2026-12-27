@@ -76,8 +76,8 @@ priv fn work() -> u8 needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails 
     protocol.Message.Hello { capabilities: 0 }.packet(generation, 0)?.write(mut out)?
     for w in windows.view_of() {
         let message = protocol.Message.Window {
-            width: w.width.to_u32()
-            height: w.height.to_u32()
+            width: protocol.side(w.width.to_u32())?
+            height: protocol.side(w.height.to_u32())?
             title: stream.bounded_title(w.title.clone())
         }
         message.packet(generation, w.id.to_u64())?.write(mut out)?
