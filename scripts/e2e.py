@@ -26,7 +26,7 @@ from mock import *
 # Keysyms.
 A, B, SHIFT, CAPS = 0x61, 0x62, 0xFFE1, 0xFFE5
 LEFT_BUTTON, RIGHT_BUTTON, MIDDLE_BUTTON = 0x110, 0x111, 0x112
-SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "blood", "agent")
+SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "agent")
 KEY_A, KEY_B, KEY_SHIFT, KEY_CAPS = 30, 48, 42, 58  # evdev codes
 USAGE = "usage: wayland-bridge-agent --wayland-display DISPLAY --instance SIGNATURE [--window ID [--allow-input]]"
 TESTS = []
