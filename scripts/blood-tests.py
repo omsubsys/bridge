@@ -3760,6 +3760,7 @@ def check_wayland(env, work):
         (home / "default").write_text("claude\n")
         show(window(3, first, "agent"))
         watch = Watch(opted, "open", other, "agent.desktop")
+        assert watch.line() == "dock-new"
         second, variables = launched()
         show(window(3, first, "agent"), window(4, second, "agent"))
         assert watch.line() == "wl:4" and watch.line(timeout=1) is None
@@ -3771,7 +3772,7 @@ def check_wayland(env, work):
         (home / "default").unlink()
         show()
         offered = desktop("open", token, "agent.desktop")
-        assert (offered.returncode, offered.stdout) == (0, b"choose\nagent\tclaude\nagent\tcodex\n"), offered
+        assert (offered.returncode, offered.stdout) == (0, b"dock-new\nchoose\nagent\tclaude\nagent\tcodex\n"), offered
         for agent_id in ("gemini", "claude;true", "--help"):
             refused = desktop("open-agent", token, "agent.desktop", agent_id)
             assert refused.returncode == 1 and b"does not offer" in refused.stderr, refused
@@ -3789,6 +3790,7 @@ def check_wayland(env, work):
         show()
         (home / "broken").write_text("")
         watch = Watch(opted, "open", token, "agent.desktop")
+        assert watch.line() == "dock-new"
         assert watch.line(timeout=30) is None
         status, error = watch.finish()
         assert (status, error) == (1, "x11-bridge-agent: No window appeared for this launch. "

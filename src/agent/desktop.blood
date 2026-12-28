@@ -539,6 +539,9 @@ priv fn ids(windows: Vec<native.Window>) -> Vec<u32> {
 
 priv fn open_app(mut d: x11.Display, res: u8, token: str, id: str, reuse: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
     let app = find_app(id)?
+    // The consumer cannot read the entry, so it is told that opening this one
+    // again means another window.
+    if wayland_wanted() && reuse && !reusable(app) { std.sys.Stdio.write_out("dock-new\n")? }
     if wayland_wanted() && launcher.picks_agent(app) && native.connect().present() && offer_agents(token)? { return }
     let owner = persistent.of(app)?
     // Clients that did not ask for Wayland windows keep the X11 reuse they had.

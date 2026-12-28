@@ -121,6 +121,7 @@ every operation behaves as above.
 | Line or operation | Meaning |
 | --- | --- |
 | `wl:N` | A Wayland window of this launch; `N` is the low 32 bits of its Hyprland address |
+| `dock-new` | First line of `open` for an `X-Omarchy-Dock-Click=new` entry: opening it again means another window |
 | `--desktop attach-app TOKEN wl:N ID` | Streams it with `wayland-bridge-agent` |
 | `choose`, then `agent<TAB>ID` lines | Omarchy has no default agent; nothing was launched |
 | `--desktop open-agent TOKEN APPID AGENTID` | Runs `omarchy-default-agent AGENTID`, then prints the windows |
