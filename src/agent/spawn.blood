@@ -46,7 +46,7 @@ pub fn detach(argv: Vec<str>, env: Vec<str>) -> u32 needs { std.sys.Process } fa
 
 /// Runs its arguments with standard error going through `relay`, this program,
 /// which writes to where standard error was. It takes no text but `argv`.
-const RELAY: str = "exec \"$$@\" 2> >(exec \"$$0\" --relay-log 2>/dev/null >&2)"
+const RELAY: str = "exec \"$$@\" 2> >(exec \"$$0\" --relay-log >&2 2>/dev/null)"
 const O_WRONLY: i32 = 1
 const O_TRUNC: i32 = 512
 /// The most the relay leaves in the file, and the most it keeps of what came
