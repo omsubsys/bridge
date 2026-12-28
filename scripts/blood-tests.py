@@ -3857,8 +3857,11 @@ def check_wayland(env, work):
         program(tools / "noisy", "for i in $(seq 1 4000); do echo \"warning $i\" >&2; done\n"
                                  "echo the real error >&2\n")
         show()
-        failed = desktop("open", token, "noisy.desktop")
-        assert failed.returncode == 1 and failed.stderr.endswith(b"Last message: the real error\n"), failed
+        # The consumer stays: one that hangs up is told of nothing.
+        watch = Watch(opted, "open", token, "noisy.desktop")
+        assert watch.line(timeout=40) is None
+        status, error = watch.finish()
+        assert status == 1 and error.endswith("Last message: the real error\n"), (status, error)
         print("the last of many short lines explains a launch")
 
         # gio's own message may arrive after it has exited.
