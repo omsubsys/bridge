@@ -301,28 +301,41 @@ pub fn State.scroll(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, 
 
 /// Float a tiled window where it is and raise it. `.None`, having said why,
 /// when the press at `x, y` must be dropped: something could not be done, or the
-/// position is no longer the same place in the window. The stream goes on.
+/// position is no longer the same place in the window. The window is then tiled
+/// again, so it is not left floating over another. The stream goes on.
 priv fn State.bring_up(mut s: State, mut h: hypr.Hyprland, x: u32, y: u32, was: View) -> Option<View> needs { sys.Shim, std.os.Libc, std.sys.Clock } {
-    try {
+    let brought: Option<View> = try {
         h.float_window(s.address)?
+        // Tagged at once: whatever fails next, what floats is marked as ours.
+        h.tag_window(s.address)?
         // Floating restores the size and position the window last had.
         h.resize_window(s.address, was.width.to_u64(), was.height.to_u64())?
         h.place_window(s.address, was.left, was.top)?
-        h.tag_window(s.address)?
         h.raise_window(s.address)?
         let now = s.view(h, x, y)?
-        if now.width != was.width || now.height != was.height || now.x - now.left != was.x - was.left ||
-            now.y - now.top != was.y - was.top || now.left != was.left || now.top != was.top {
+        if now.width == was.width && now.height == was.height && now.x - now.left == was.x - was.left &&
+            now.y - now.top == was.y - was.top && now.left == was.left && now.top == was.top {
+            .Some(now)
+        } else {
             s.dropped("a button press: the window moved when it was floated")
-            return .None
+            .None
         }
-        .Some(now)
     } catch {
         sys.Failed { .. } => {
             s.dropped("a button press: the window could not be brought to the front")
             .None
         }
     }
+    if brought.is_none() {
+        // The tag stays if the window could not be tiled.
+        try {
+            h.tile_window(s.address)?
+            h.untag_window(s.address)?
+        } catch {
+            sys.Failed { .. } => s.dropped("the window's place in the tiling: it was left floating")
+        }
+    }
+    brought
 }
 
 priv fn State.click(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, button: u8, pressed: bool) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {

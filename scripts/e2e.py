@@ -333,7 +333,7 @@ def lua_configured_hyprland_gets_lua_dispatchers(fixture):
         "focuswindow address:0x12345678",
         "hl.dsp.focus({window = 'address:0x12345678'})",
         "hl.dsp.cursor.move({x = 105, y = 206})",
-        "hl.dsp.window.float({window = 'address:0x12345678', action = 'set'})",
+        "hl.dsp.window.float({window = 'address:0x12345678', action = 'on'})",
         "hl.dsp.window.tag({window = 'address:0x12345678', tag = '+wayland-bridge-floated'})",
         "hl.dsp.window.resize({x = 120, y = 80, relative = false, window = 'address:0x12345678'})",
     ]
@@ -1569,9 +1569,10 @@ def a_press_raises_a_sized_window_over_bridge_windows_only(fixture):
 
 
 BRING_UP = [
-    FLOAT[0], "resizewindowpixel exact 96 64,address:0x12345678", "movewindowpixel exact 100 200,address:0x12345678",
-    FLOAT[1], RAISE,
+    *FLOAT, "resizewindowpixel exact 96 64,address:0x12345678", "movewindowpixel exact 100 200,address:0x12345678",
+    RAISE,
 ]
+TILE = ["settiled address:0x12345678", f"tagwindow -{FLOATED} address:0x12345678"]
 
 
 def covered_tiled(fixture, above=None, own=None):
@@ -1638,7 +1639,9 @@ def a_window_that_cannot_be_brought_up_as_it_was_gets_no_press(fixture):
     stream = fixture.stream()
     stream.eof()
     assert stream.wait() == (0, "")
-    for refused, moved in ((("alterzorder",), False), (("setfloating",), False), ((), True)):
+    cases = [(("alterzorder",), False), (("setfloating",), False), (("tagwindow +",), False),
+             (("resizewindowpixel",), False), (("movewindowpixel",), False), ((), True)]
+    for refused, moved in cases:
         with Fixture(fixture.agent) as other:
             other.hypr.refused = refused
             stream = covered_tiled(other)
@@ -1651,6 +1654,10 @@ def a_window_that_cannot_be_brought_up_as_it_was_gets_no_press(fixture):
             status, errors = stream.wait()
             assert status == 0 and "dropped a button press" in errors, (refused, moved, errors)
             assert not other.wayland.buttons(), (refused, moved)
+            # Tiled again and no longer marked, not left floating over the rest.
+            assert other.hypr.dispatches()[-2:] == TILE, (refused, moved, other.hypr.dispatches())
+            own = other.hypr.clients[0] if other.hypr.clients[0]["address"] == ADDRESS else other.hypr.clients[-1]
+            assert not own["floating"] and FLOATED not in own.get("tags", []), (refused, moved, own)
 
 
 @test

@@ -536,13 +536,25 @@ pub fn Hyprland.move_cursor(mut h: Hyprland, x: i64, y: i64) needs { sys.Shim, s
 /// Take a window out of the tiling, so it can be given a size.
 pub fn Hyprland.float_window(mut h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     let target = canonical_address(address)
-    h.dispatch("setfloating address:$target", "hl.dsp.window.float({window = 'address:$target', action = 'set'})")?
+    h.dispatch("setfloating address:$target", "hl.dsp.window.float({window = 'address:$target', action = 'on'})")?
+}
+
+/// Put a window back into the tiling.
+pub fn Hyprland.tile_window(mut h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch("settiled address:$target", "hl.dsp.window.float({window = 'address:$target', action = 'off'})")?
 }
 
 /// Mark a window as floated by an agent.
 pub fn Hyprland.tag_window(mut h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     let target = canonical_address(address)
     h.dispatch("tagwindow +$FLOATED_TAG address:$target", "hl.dsp.window.tag({window = 'address:$target', tag = '+$FLOATED_TAG'})")?
+}
+
+/// Take the mark off again.
+pub fn Hyprland.untag_window(mut h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch("tagwindow -$FLOATED_TAG address:$target", "hl.dsp.window.tag({window = 'address:$target', tag = '-$FLOATED_TAG'})")?
 }
 
 /// Put a floating window above the other floating windows.
