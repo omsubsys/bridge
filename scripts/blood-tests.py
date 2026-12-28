@@ -35,6 +35,7 @@ x.XChangeWindowAttributes(d, w, c.c_ulong(1 << 9), attributes)
 x.XMapRaised(d, w)
 x.XSync(d, 0)
 print("mapped", flush=True)
+print(w.value, flush=True)
 time.sleep(60)
 """
 
@@ -2969,6 +2970,44 @@ def check_desktop(env, spawn, work):
     assert stream.close() == 0
     child.terminate()
     print("open reuses a running application")
+
+    # xterm's Ctrl+click menu is override-redirect: no client list has it.
+    first = Watch(env, "launch", token, "term.desktop")
+    main = first.window()
+    assert main, "xterm was not reported"
+    second = Watch(env, "open", other, "term.desktop")
+    assert second.window(), "the running xterm was not reused"
+
+    def xdotool(*args):
+        subprocess.run(["xdotool", *args], env=env, check=True, timeout=5)
+
+    xdotool("windowactivate", "--sync", str(main))
+    xdotool("mousemove", "--window", str(main), "40", "40", "keydown", "ctrl", "mousedown", "1")
+    menu = first.window()
+    assert menu and second.window() == menu, "the menu was not announced to both"
+
+    def attached(owner, xid):
+        stream = Stream(env, xid, allow_input=True,
+                        command=[BLOOD_AGENT, "--desktop", "attach-app", owner, str(xid), "term.desktop"])
+        assert stream.close() == 0
+
+    attached(token, menu)
+    print("a launched application's menu is streamed")
+    attached(other, menu)
+    print("a reused application's menu is streamed")
+    xdotool("mouseup", "1", "keyup", "ctrl")
+    stranger = subprocess.Popen(
+        [sys.executable, "-I", "-c", POPUP], env=env, stdout=subprocess.PIPE, text=True)
+    assert stranger.stdout.readline().strip() == "mapped"
+    unrelated = stranger.stdout.readline().strip()
+    for owner in (token, other):
+        refused = desktop("attach-app", owner, unrelated, "term.desktop")
+        assert refused.returncode != 0 and b"no longer belongs" in refused.stderr, refused
+    stranger.kill()
+    stranger.wait(timeout=5)
+    print("another process's popup is refused")
+    assert second.finish()[0] == 0 and first.finish()[0] == 0
+    subprocess.run(["xkill", "-id", str(main)], env=env, check=True, timeout=5, stdout=subprocess.DEVNULL)
 
     # Without DISPLAY the session comes from systemd.
     tools = os.path.join(work, "tools")
