@@ -793,6 +793,41 @@ def a_click_reaches_a_sized_window_under_another(windows):
 
 
 @check
+def a_click_brings_up_a_tiled_window_under_a_sized_one(windows):
+    window, log = windows.viewer("/tmp/first.log")
+    other, other_log = windows.viewer("/tmp/second.log")
+    first, second = Agent(window).ready(), Agent(other).ready()
+    before = steady(other["address"])
+    assert not before["floating"], before
+    first.send(RESIZE, struct.pack("<II", 600, 400))
+    until(lambda: find(window["address"])["size"] == [600, 400] or first.process.poll() is not None, "the size")
+    before = steady(other["address"])
+    # Over the middle of the tiled window.
+    x, y = before["at"][0] + before["size"][0] // 2 - 300, before["at"][1] + before["size"][1] // 2 - 200
+    dispatch(f"hl.dsp.window.move({{window = 'address:{window['address']}', x = {x}, y = {y}, relative = false}})")
+    second.ready()
+
+    def click_and_type(agent, target, path):
+        now = find(target["address"])
+        agent.motion(now["size"][0] // 2, now["size"][1] // 2)
+        agent.click()
+        agent.key(0x61, True)
+        agent.key(0x61, False)
+        until(lambda: (("272", "1") in buttons(path()) and keys(path(), 0)) or agent.process.poll() is not None,
+              "the click and the key")
+        alive(agent)
+        assert [c["address"] for c in clients()][-1] == target["address"], clients()
+
+    focus(window)
+    click_and_type(second, other, other_log)
+    after = find(other["address"])
+    assert after["floating"] and after["at"] == before["at"] and after["size"] == before["size"], (before, after)
+    click_and_type(first, window, log)
+    first.stop()
+    second.stop()
+
+
+@check
 def never_raises_over_a_window_the_bridge_did_not_float(windows):
     window, log = windows.viewer("/tmp/under.log")
     other, other_log = windows.viewer("/tmp/over.log")

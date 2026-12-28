@@ -346,6 +346,21 @@ pub fn may_raise(clients: Vec<Client>, own: u64, monitors: Vec<Monitor>, layers:
     found
 }
 
+/// `may_raise` for a tiled window once it floats where it is: every floating
+/// window is over it now, and is judged as it would be then. A group is left
+/// alone, since floating one of its windows floats them all.
+pub fn may_float_and_raise(clients: Vec<Client>, own: u64, monitors: Vec<Monitor>, layers: Vec<Area>, x: i64, y: i64) -> bool {
+    if clients[own].floating || clients[own].grouped > 1i64 { return false }
+    let afloat = Vec.new<Client>()
+    let first = clients[own].clone()
+    first.floating = true
+    afloat.push(first)
+    for i in 0..clients.len() {
+        if i != own { afloat.push(clients[i].clone()) }
+    }
+    may_raise(afloat, 0, monitors, layers, x, y)
+}
+
 /// Whether `clients[own]`, or a window on its workspace, is fullscreen or
 /// maximized.
 pub fn fullscreen_beside(clients: Vec<Client>, own: u64) -> bool {

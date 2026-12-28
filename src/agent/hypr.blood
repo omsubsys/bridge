@@ -551,6 +551,15 @@ pub fn Hyprland.raise_window(mut h: Hyprland, address: u64) needs { sys.Shim, st
     h.dispatch("alterzorder top,address:$target", "hl.dsp.window.alter_zorder({window = 'address:$target', mode = 'top'})")?
 }
 
+/// Put a floating window's top left corner at a desktop position.
+pub fn Hyprland.place_window(mut h: Hyprland, address: u64, x: i64, y: i64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch(
+        "movewindowpixel exact $x $y,address:$target",
+        "hl.dsp.window.move({x = $x, y = $y, relative = false, window = 'address:$target'})",
+    )?
+}
+
 /// Resize to a size in logical pixels.
 pub fn Hyprland.resize_window(mut h: Hyprland, address: u64, width: u64, height: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     let target = canonical_address(address)

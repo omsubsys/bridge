@@ -332,6 +332,7 @@ class Hyprland:
         self.replies = {}  # request -> raw reply
         self.focus_moves = True  # whether a focus dispatch takes effect
         self.resizes = True  # whether a resize dispatch takes effect
+        self.refused = ()  # dispatch prefixes answered with an error
         self.pointer = (0, 0)  # the cursor, moved by movecursor
         self.options = {"input:follow_mouse": 1, "general:resize_on_border": 0}
         self.lock = None  # where a pointer lock keeps the cursor
@@ -423,6 +424,8 @@ class Hyprland:
             if not command.startswith("hl."):
                 return b'error: [string "return hl.dispatch(...)"]:1: \')\' expected\n'
             command = from_lua(command)
+        if command.startswith(tuple(self.refused)):
+            return b"refused\n"
         if self.dispatch_reply == "ok":
             if command.startswith("movecursor "):  # a locked cursor is put back: see cursorpos
                 self.pointer = tuple(int(v) for v in command.split()[1:])
@@ -441,6 +444,11 @@ class Hyprland:
                 target = command.split(":", 1)[1]
                 for c in self.clients:
                     c["floating"] = c["floating"] or c["address"] == target
+            elif command.startswith("movewindowpixel exact "):
+                x, y = command.split(" ")[2], command.split(" ")[3].split(",")[0]
+                for c in self.clients:
+                    if c["address"] == command.split(":", 1)[1]:
+                        c["at"] = [int(x), int(y)]
             elif command.startswith("resizewindowpixel exact ") and self.resizes:
                 width, height = command.split(" ")[2], command.split(" ")[3].split(",")[0]
                 for c in self.clients:
@@ -456,6 +464,8 @@ def from_lua(command):
         (r"hl\.dsp\.cursor\.move\(\{x = (-?\d+), y = (-?\d+)\}\)", r"movecursor \1 \2"),
         (r"hl\.dsp\.window\.resize\(\{x = (\d+), y = (\d+), relative = false, window = 'address:(\w+)'\}\)",
          r"resizewindowpixel exact \1 \2,address:\3"),
+        (r"hl\.dsp\.window\.move\(\{x = (-?\d+), y = (-?\d+), relative = false, window = 'address:(\w+)'\}\)",
+         r"movewindowpixel exact \1 \2,address:\3"),
         (r"hl\.dsp\.window\.alter_zorder\(\{window = 'address:(\w+)', mode = 'top'\}\)", r"alterzorder top,address:\1"),
         (r"hl\.dsp\.window\.tag\(\{window = 'address:(\w+)', tag = '\+([\w-]+)'\}\)", r"tagwindow +\2 address:\1"),
         (r"hl\.dsp\.window\.float\(\{window = 'address:(\w+)', action = 'set'\}\)", r"setfloating address:\1"),
