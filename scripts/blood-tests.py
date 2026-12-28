@@ -1,4 +1,5 @@
 """Check the Blood agent on authenticated Xvfb."""
+import json
 import os
 import re
 import select
