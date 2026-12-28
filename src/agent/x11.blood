@@ -765,6 +765,12 @@ pub fn take_events(mut d: Display) -> Vec<std.bytes.Bytes> {
     events
 }
 
+/// Queue taken events again, ahead of any that have arrived since.
+pub fn return_events(mut d: Display, move events: Vec<std.bytes.Bytes>) {
+    let newer = std.mem.replace(mut d.events, events)
+    for event in newer { d.events.push(event.clone()) }
+}
+
 pub fn event_kind(packet: [u8]) -> u8 {
     packet[0] & 0x7fu8
 }

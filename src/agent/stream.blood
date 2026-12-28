@@ -13,8 +13,11 @@ const EVENT_PROPERTY: u8 = 28
 // StructureNotify, FocusChange and PropertyChange.
 const WINDOW_EVENTS: u32 = 0x620000
 const FRAME_NS: u64 = 33000000
-/// Between looks at the focus, which cost a round trip while input is held.
+/// Between looks at the focus, which cost a round trip while input is held. They
+/// wait while a frame is going out, when focus events tell.
 const FOCUS_NS: u64 = 10000000
+/// Output that has not moved for this long is no longer going out.
+const STALL_NS: u64 = 100000000
 /// How long queued input is handled before frames, signals and the end of input
 /// get a turn.
 const INPUT_NS: u64 = 10000000
@@ -332,14 +335,8 @@ priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.C
             injector.release(mut d)?
             s.destroy()?
             return
-        } else if kind == EVENT_FOCUS_OUT && view[1] != NOTIFY_INFERIOR {
-            // A grab takes the keys but not the pointer: a GTK menu takes one
-            // while the button that opened it is still held.
-            if view[8] == NOTIFY_GRAB {
-                injector.release_keys(mut d)?
-            } else {
-                injector.lose_focus(mut d)?
-            }
+        } else if kind == EVENT_FOCUS_OUT {
+            focus_out(mut d, mut injector, view)?
         } else if kind == EVENT_UNMAP {
             injector.release(mut d)?
             if s.negotiated { s.send(protocol.Message.Pause)? }
@@ -350,13 +347,39 @@ priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.C
     }
 }
 
+/// Release what a FocusOut takes away.
+priv fn focus_out(mut d: x11.Display, mut injector: inject.Injector, event: [u8]) needs { std.os.Libc } fails { x11.Unavailable } {
+    if event[1] == NOTIFY_INFERIOR { return }
+    // A grab takes the keys but not the pointer: a GTK menu takes one while the
+    // button that opened it is still held.
+    if event[8] == NOTIFY_GRAB {
+        injector.release_keys(mut d)?
+    } else {
+        injector.lose_focus(mut d)?
+    }
+}
+
+/// Release input for a focus loss that has already arrived, leaving every event
+/// queued. A capture waits for the server several times over, behind whatever it
+/// is drawing, and keys must not stay held until the last of those.
+priv fn heed_focus(mut d: x11.Display, mut injector: inject.Injector) needs { std.os.Libc } fails { x11.Unavailable } {
+    if !injector.holding() { return }
+    let _ = x11.poll_events(mut d)?
+    let events = x11.take_events(mut d)
+    for event in events.view_of() {
+        if x11.event_kind(event.view_of()) == EVENT_FOCUS_OUT { focus_out(mut d, mut injector, event.view_of())? }
+    }
+    x11.return_events(mut d, move events)
+}
+
 /// Append a Window and a Frame packet. The pixels are read straight into `out`,
 /// so without `.Ready` it can end in part of a packet.
-priv fn Session.queue_frame(mut s: Session, mut d: x11.Display, capture: x11.Capture, window: u32) -> x11.Shot<()> needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+priv fn Session.queue_frame(mut s: Session, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, window: u32) -> x11.Shot<()> needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
     // The window can vanish between two requests; its DestroyNotify follows.
     let .Some(title) = x11.window_title(mut d, window)? else { return .Hidden }
-    // Nothing may come between measuring and reading: a resize there spoils
-    // the capture.
+    heed_focus(mut d, mut injector)?
+    // Little may come between measuring and reading: a resize there spoils the
+    // capture.
     let view = match x11.measure(mut d, capture)? {
         .Ready(found) => found
         .Hidden => return .Hidden
@@ -364,6 +387,7 @@ priv fn Session.queue_frame(mut s: Session, mut d: x11.Display, capture: x11.Cap
         .TooLarge => return .TooLarge
         .Raced => return .Raced
     }
+    heed_focus(mut d, mut injector)?
     s.send(protocol.Message.Window { width: protocol.side(view.width)?, height: protocol.side(view.height)?, title: bounded_title(title) })?
     protocol.write_frame_start(mut s.out, s.generation, WINDOW, view.width, view.height)?
     x11.shoot(mut d, capture, view, mut s.out)?
@@ -380,7 +404,7 @@ priv fn Session.capture(mut s: Session, mut d: x11.Display, capture: x11.Capture
         }
     }
     let start = s.out.len()
-    match s.queue_frame(mut d, capture, window)? {
+    match s.queue_frame(mut d, capture, mut injector, window)? {
         .Ready(_) => {
             s.dirty = false
             s.failures = 0
@@ -482,6 +506,9 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
     }
     let drain_deadline: u64 = 0
     let focus_due: u64 = 0
+    // The output as last seen, and when it last changed.
+    let seen: u64 = 0
+    let moved: u64 = 0
     // Input read and not yet handled, and whether the consumer has finished.
     let backlog = false
     let eof = false
@@ -517,6 +544,18 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
                 s.send(protocol.Message.Clipboard(text.clone()))?
                 continue
             }
+        }
+        // Every write moves this: `sent` grows, or the output is emptied.
+        if s.out.len() + s.sent != seen {
+            seen = s.out.len() + s.sent
+            moved = now
+        }
+        // Looking at the focus waits for the server, so not between the writes
+        // of a frame: a large one takes hundreds. A consumer that has stopped
+        // reading must not stop the looking.
+        if !s.closing && (s.out.len() == 0 || now >= moved + STALL_NS) && now >= focus_due {
+            focus_due = now + FOCUS_NS
+            injector.check_focus(mut d)?
         }
         // Capture only once earlier output has drained, so a slow consumer
         // always receives the newest frame and never a backlog.
@@ -559,12 +598,6 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
             if eof && !backlog { return }
         }
         s.handle_events(mut d, capture, mut injector, mut board, window)?
-        // A large frame goes out in hundreds of writes, each a pass of this loop.
-        let after = std.sys.Clock.now()
-        if after >= focus_due {
-            focus_due = after + FOCUS_NS
-            injector.check_focus(mut d)?
-        }
     }
 }
 
