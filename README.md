@@ -149,7 +149,8 @@ not seen.
 Keyboard input accepts level-zero keysyms with explicit modifier key presses,
 matching `x11-bridge`. Keys are translated through the embedded US `pc105`
 keymap to evdev codes; modifier keys update the virtual keyboard modifier mask,
-and lock keys toggle their locked bit. Unsupported keysyms are rejected.
+and lock keys toggle their locked bit. A keysym with no level-zero keycode is
+dropped with a line on standard error, and nothing is held for it.
 Keyboard events are injected only while the selected window has Hyprland
 keyboard focus: pressing a key while unfocused releases held input. Focus loss,
 pause, hide/unmap, transport errors, transport EOF and `SIGHUP`, `SIGINT`,
@@ -164,7 +165,23 @@ compositor failure cannot guarantee input cleanup.
 
 `Resize { width, height }` is available when `CAP_RESIZE` is negotiated and the
 consumer is not paused. The size is in frame pixels. A tiled window is sized by
-Hyprland's layout, so it may not take the exact size.
+Hyprland's layout, so the agent floats it first, tags it
+`wayland-bridge-floated` and leaves it floating. It resizes nothing while a
+window on the workspace is fullscreen or maximized, nor a tiled window in a
+group; the stream then goes on at the window's own size.
+
+Floating windows can cover one another, so a button press on a covered part of a
+window the consumer has sized raises it first, but only if it has the focus and
+every window above it that overlaps it anywhere, not only at the point, is a
+floating, unpinned window with that tag. Dialogs and other windows that float by
+themselves never have it. Otherwise the press is dropped, as is a press while
+Hyprland refuses the window focus. The tag is a hint: any program of the same
+user can set it. It stays on the window after the stream ends, so a window later
+tiled and floated again by hand still counts.
+
+`--pid PID`, with `--window`, refuses a window that process does not own.
+Hyprland reuses the addresses of closed windows, so a caller that chose a
+window by its process should pass it.
 
 ## Verification
 

@@ -32,7 +32,15 @@ pub struct Client {
     pub bar: i64
     /// How far outside it a press resizes it, or 0.
     pub grab: i64
+    /// The process that owns it, or 0 when the list does not say.
+    pub pid: i64
+    /// A bridge agent took it out of the tiling.
+    pub tagged: bool
 }
+
+/// Set on a window the agent floats, so that agents can tell them apart from
+/// windows that float by themselves.
+pub const FLOATED_TAG: str = "wayland-bridge-floated"
 
 /// The group bar's height with Hyprland's default settings.
 const GROUP_BAR: i64 = 21
@@ -102,6 +110,13 @@ pub fn Client.pixel_height(c: Client) -> u32 fails { sys.Failed } {
     c.height.to_u32()
 }
 
+/// Refuse a window that the process `pid` does not own.
+pub fn Client.check_owner(c: Client, pid: i64) fails { sys.Failed } {
+    if c.pid != pid {
+        fail sys.Failed { reason: "selected Hyprland window belongs to another process" }
+    }
+}
+
 /// Mapped, visible and of a usable size.
 pub fn Client.is_listed(c: Client) -> bool {
     c.mapped && !c.hidden && c.width > 0i64 && c.width <= 16384i64 && c.height > 0i64 && c.height <= 16384i64
@@ -138,7 +153,7 @@ priv fn client(v: std.json.Value) -> Client fails { sys.Failed } {
     let .Object { keys, values } = v else { fail malformed_list() }
     let c = Client {
         address: "", mapped: false, hidden: false, x: 0, y: 0, width: 0, height: 0, title: "", monitor: -1
-        floating: false, pinned: false, accepts_input: true, fullscreen: 0, over_fullscreen: false, workspace: "", grouped: 0, bar: 0, grab: 0
+        floating: false, pinned: false, accepts_input: true, fullscreen: 0, over_fullscreen: false, workspace: "", grouped: 0, bar: 0, grab: 0, pid: 0, tagged: false
     }
     // Each known field may appear once; other fields are ignored.
     let seen: u32 = 0
@@ -158,6 +173,8 @@ priv fn client(v: std.json.Value) -> Client fails { sys.Failed } {
             "allowedOverFullscreen" => 2048
             "workspace" => 4096
             "grouped" => 8192
+            "pid" => 16384
+            "tags" => 32768
             _ => 0
         }
         if bit == 0 { continue }
@@ -194,6 +211,15 @@ priv fn client(v: std.json.Value) -> Client fails { sys.Failed } {
             c.over_fullscreen = flag(values[i])?
         } else if bit == 4096 {
             c.workspace = member_text(values[i], "name")
+        } else if bit == 16384 {
+            c.pid = integer(values[i])?
+        } else if bit == 32768 {
+            let .List { items } = values[i] else { continue }
+            for k in 0..items.len() {
+                if items[k] is .Str { value } {
+                    if value == FLOATED_TAG { c.tagged = true }
+                }
+            }
         } else if values[i] is .List { items } {
             c.grouped = items.len().to_i64()
             if c.grouped > 0i64 { c.bar = GROUP_BAR }
@@ -505,6 +531,24 @@ pub fn Hyprland.focus_window(mut h: Hyprland, address: u64) needs { sys.Shim, st
 
 pub fn Hyprland.move_cursor(mut h: Hyprland, x: i64, y: i64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     h.dispatch("movecursor $x $y", "hl.dsp.cursor.move({x = $x, y = $y})")?
+}
+
+/// Take a window out of the tiling, so it can be given a size.
+pub fn Hyprland.float_window(mut h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch("setfloating address:$target", "hl.dsp.window.float({window = 'address:$target', action = 'set'})")?
+}
+
+/// Mark a window as floated by an agent.
+pub fn Hyprland.tag_window(mut h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch("tagwindow +$FLOATED_TAG address:$target", "hl.dsp.window.tag({window = 'address:$target', tag = '+$FLOATED_TAG'})")?
+}
+
+/// Put a floating window above the other floating windows.
+pub fn Hyprland.raise_window(mut h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch("alterzorder top,address:$target", "hl.dsp.window.alter_zorder({window = 'address:$target', mode = 'top'})")?
 }
 
 /// Resize to a size in logical pixels.

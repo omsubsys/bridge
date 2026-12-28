@@ -19,3 +19,18 @@ test "window identities are decimal or hex" {
     assert window_error("-1") == "invalid digit found in string"
     assert window_error("0x100000000") == "number too large to fit in target type"
 }
+
+priv fn pid_refused(text: str) -> bool {
+    try { let _ = parse_pid(text)? } catch {
+        sys.Failed { .. } => return true
+    }
+    false
+}
+
+test "process ids are positive decimals" {
+    assert parse_pid("1")? == 1
+    assert parse_pid("2147483647")? == 2147483647
+    for text in ["", "0", "-1", "+1", "0x1", "12x", "2147483648", "99999999999999999999"] {
+        assert pid_refused(text)
+    }
+}

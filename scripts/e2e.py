@@ -7,6 +7,7 @@ Usage: e2e.py AGENT [NAME-SUBSTRING...]
 import faulthandler
 import itertools
 import json
+import socket
 import os
 import queue
 import re
@@ -28,7 +29,7 @@ A, B, SHIFT, CAPS = 0x61, 0x62, 0xFFE1, 0xFFE5
 LEFT_BUTTON, RIGHT_BUTTON, MIDDLE_BUTTON = 0x110, 0x111, 0x112
 SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "agent")
 KEY_A, KEY_B, KEY_SHIFT, KEY_CAPS = 30, 48, 42, 58  # evdev codes
-USAGE = "usage: wayland-bridge-agent --wayland-display DISPLAY --instance SIGNATURE [--window ID [--allow-input]]"
+USAGE = "usage: wayland-bridge-agent --wayland-display DISPLAY --instance SIGNATURE [--window ID [--pid PID] [--allow-input]]"
 TESTS = []
 MARKERS = itertools.count(200)
 
@@ -125,6 +126,14 @@ def rejects_bad_options_and_environment(fixture):
         (["--wayland-display", "wayland-test", "--instance", "absent"], "No such file or directory (os error 2)"),
         (base + ["--window", "+305419896", "--instance"], USAGE),
         (base + ["--window", "7"], "selected Hyprland window was not found"),
+        (base + ["--window", "7", "--pid"], USAGE),
+        (base + ["--window", "7", "--pid", "1", "--pid", "1"], USAGE),
+        (base + ["--pid", "4242"], "invalid agent options"),
+        (base + ["--window", "7", "--pid", "0"], "invalid process id"),
+        (base + ["--window", "7", "--pid", "-1"], "invalid process id"),
+        (base + ["--window", "7", "--pid", "12x"], "invalid process id"),
+        (base + ["--window", "7", "--pid", "2147483648"], "invalid process id"),
+        (base + ["--window", "305419896", "--pid", "4243"], "selected Hyprland window belongs to another process"),
     ]
     for args, reason in cases:
         status, out, err = fixture.run(*args)
@@ -324,6 +333,8 @@ def lua_configured_hyprland_gets_lua_dispatchers(fixture):
         "focuswindow address:0x12345678",
         "hl.dsp.focus({window = 'address:0x12345678'})",
         "hl.dsp.cursor.move({x = 105, y = 206})",
+        "hl.dsp.window.float({window = 'address:0x12345678', action = 'set'})",
+        "hl.dsp.window.tag({window = 'address:0x12345678', tag = '+wayland-bridge-floated'})",
         "hl.dsp.window.resize({x = 120, y = 80, relative = false, window = 'address:0x12345678'})",
     ]
 
@@ -452,7 +463,6 @@ def rejected_consumer_packets_end_the_stream_and_release_input(fixture):
         (lambda s: s.write(packet(PAUSE, 1, 0)), "window identity must be nonzero"),
         (lambda s: s.write(packet(PAUSE, 1, 1, b"x")), "control packet must be empty"),
         (lambda s: (s.write(header[:20]), s.eof()), "failed to fill whole buffer"),
-        (lambda s: s.key(0x41, True), "keysym has no level-zero keycode"),
         (lambda s: s.key(0, True), "invalid keysym"),
         (lambda s: s.button(6, True), "invalid message payload"),
         (lambda s: s.motion(96, 0), "pointer outside window"),
@@ -640,7 +650,8 @@ def settled(fixture, stream):
 
 def acted(fixture):
     """The dispatches, without the markers `settled` leaves."""
-    return [d for d in fixture.hypr.dispatches() if not re.search(r"exact (\d+) \1,", d)]
+    return [d for d in fixture.hypr.dispatches()
+            if not re.search(r"exact (\d+) \1,", d) and not d.startswith(("setfloating ", "tagwindow "))]
 
 
 def axes(fixture):
@@ -677,7 +688,7 @@ def scroll_warps_to_the_window_without_focusing_it(fixture):
     scroll(stream)
     settled(fixture, stream)
     assert axes(fixture) == [-15.0]
-    moves = [d for d in fixture.hypr.dispatches() if not d.startswith("resize")]
+    moves = acted(fixture)
     assert moves == ["movecursor 105 206"] and fixture.hypr.active == "0x999", moves
 
 
@@ -755,12 +766,19 @@ def scroll_to_an_unfocused_window_needs_the_pointer_to_follow(fixture):
 
 
 @test
-def a_press_is_refused_unless_focus_took_effect(fixture):
+def a_press_is_dropped_unless_focus_took_effect(fixture):
     fixture.hypr.focus_moves = False
     stream = pointed(fixture)
-    stream.button(1, True)
-    assert stream.wait() == (1, "wayland-bridge-agent: selected window is not focused\n")
+    click(stream)
+    settled(fixture, stream)
     assert not fixture.wayland.buttons()
+    # Nothing is held, and the stream carries on once focus is allowed again.
+    fixture.hypr.focus_moves = True
+    click(stream)
+    settled(fixture, stream)
+    assert fixture.wayland.buttons() == [(LEFT_BUTTON, 1), (LEFT_BUTTON, 0)], fixture.wayland.buttons()
+    stream.eof()
+    assert stream.wait() == (0, "wayland-bridge-agent: dropped a button press: the window could not be focused\n")
 
 
 @test
@@ -1106,14 +1124,25 @@ def a_bar_hidden_under_fullscreen_takes_nothing(fixture):
         ("2", 0, 1, False),  # maximized leaves the bar showing
         ("3", 0, 2, False),
     ):
-        settled(fixture, stream)
+        typed(fixture, stream)
         screen(fixture, {level: [dict(bar, alpha=alpha)]}, fullscreen)
         before = len(axes(fixture)), len(fixture.wayland.buttons())
         scroll(stream)
         click(stream)
-        settled(fixture, stream)
+        typed(fixture, stream)
         after = len(axes(fixture)), len(fixture.wayland.buttons())
         assert (after != before) == reached, (level, alpha, fullscreen, before, after)
+
+
+def typed(fixture, stream):
+    """`settled` for a focused window that may be fullscreen, which a resize
+    leaves alone: a key marks the place instead."""
+    for _ in range(2):
+        seen = len(fixture.wayland.keys())
+        stream.key(0x61, True)
+        stream.key(0x61, False)
+        until(lambda: len(fixture.wayland.keys()) >= seen + 2, "the agent to catch up")
+    until(fixture.wayland.drained, "the compositor to catch up")
 
 
 def omarchy(fixture):
@@ -1423,6 +1452,167 @@ def the_position_is_forgotten_with_the_held_input(fixture):
     assert stream.wait() == (1, "wayland-bridge-agent: dropped a scroll: the pointer has no position yet\n"
                                 "wayland-bridge-agent: pointer position unknown before button press\n")
 
+
+@test
+def an_unknown_keysym_is_dropped_and_holds_nothing(fixture):
+    fixture.hypr.active = ADDRESS
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    stream.key(SHIFT, True)
+    stream.key(0x41, True)  # a shifted symbol is not level zero
+    stream.key(0x41, False)
+    stream.key(SHIFT, False)
+    stream.key(A, True)
+    stream.key(A, False)
+    until(lambda: (KEY_A, 0) in fixture.wayland.keys(), "the key after the dropped one")
+    assert fixture.wayland.keys() == [(KEY_SHIFT, 1), (KEY_SHIFT, 0), (KEY_A, 1), (KEY_A, 0)]
+    assert fixture.wayland.modifiers()[-1] == (0, 0, 0, 0)
+    stream.eof()
+    assert stream.wait() == (0, "wayland-bridge-agent: dropped a key press: the keysym has no level-zero keycode\n")
+
+
+FLOATED = "wayland-bridge-floated"
+FLOAT = ["setfloating address:0x12345678", f"tagwindow +{FLOATED} address:0x12345678"]
+RAISE = "alterzorder top,address:0x12345678"
+SIZE = "resizewindowpixel exact 120 80,address:0x12345678"
+
+
+def resized(agent, clients, lua=False):
+    """What a resize dispatches for these clients, once a later key is through."""
+    with Fixture(agent) as fixture:
+        fixture.hypr.clients, fixture.hypr.lua, fixture.hypr.active = clients, lua, ADDRESS
+        stream = fixture.stream(allow_input=True)
+        stream.expect(FRAME)
+        stream.resize(120, 80)
+        stream.key(0x61, True)
+        until(lambda: fixture.wayland.keys(), "the key after the resize")
+        stream.expect(FRAME)
+        return [d for d in fixture.hypr.dispatches() if not d.startswith("hl.")]
+
+
+@test
+def a_tiled_window_is_floated_and_tagged_before_it_is_resized(fixture):
+    stream = fixture.stream()
+    stream.eof()
+    assert stream.wait() == (0, "")
+    assert resized(fixture.agent, [client()]) == FLOAT + [SIZE]
+    # One that already floated, as a dialog does, is not tagged.
+    assert resized(fixture.agent, [client(floating=True)]) == [SIZE]
+
+
+@test
+def fullscreen_windows_and_tiled_groups_are_not_resized(fixture):
+    stream = fixture.stream()
+    stream.eof()
+    assert stream.wait() == (0, "")
+    other = dict(address="0x999", at=[0, 0], size=[500, 500])
+    for clients in (
+        [client(fullscreen=2)],
+        [client(floating=True, fullscreen=1)],
+        [client(), client(fullscreen=2, **other)],
+        [client(), client(fullscreen=1, **other)],
+        [client(grouped=["0x12345678", "0x999"])],
+    ):
+        assert resized(fixture.agent, clients) == [], clients
+    # Fullscreen on another workspace changes nothing.
+    assert resized(fixture.agent, [client(), client(fullscreen=2, workspace={"name": "2"}, **other)]) == FLOAT + [SIZE]
+
+
+def pressed_over(agent, above, focus_moves=True, layers=None, beside=()):
+    """Press where `above` covers a sized window; returns (dispatches, buttons)."""
+    with Fixture(agent) as fixture:
+        fixture.hypr.clients = [client(floating=True)] + above
+        fixture.hypr.active = "0x999"
+        fixture.hypr.focus_moves = focus_moves
+        if layers:
+            fixture.hypr.replies["j/layers"] = json.dumps(layers).encode()
+        stream = fixture.stream(allow_input=True)
+        stream.expect(FRAME)
+        stream.resize(96, 64)
+        # Sized before anything is fullscreen, which would leave it unsized.
+        until(lambda: any(d.startswith("resizewindowpixel") for d in fixture.hypr.dispatches()), "the size")
+        fixture.hypr.clients += beside
+        stream.motion(5, 6)
+        stream.button(1, True)
+        if focus_moves:
+            typed(fixture, stream)
+        else:
+            settled(fixture, stream)
+        stream.eof()
+        status, errors = stream.wait()
+        assert status == 0, errors
+        return fixture.hypr.dispatches(), fixture.wayland.buttons()
+
+
+@test
+def a_press_raises_a_sized_window_over_bridge_windows_only(fixture):
+    stream = fixture.stream()
+    stream.eof()
+    assert stream.wait() == (0, "")
+    dispatches, buttons = pressed_over(fixture.agent, [over(tags=[FLOATED])])
+    assert RAISE in dispatches and (LEFT_BUTTON, 1) in buttons, (dispatches, buttons)
+    bar = {"A": {"levels": {"2": [{"x": 0, "y": 0, "w": 1280, "h": 300}]}}}
+    elsewhere = client(address="0x888", at=[700, 700], size=[10, 10], fullscreen=2)
+    refused = {
+        "an untagged window": dict(above=[over()]),
+        "one untagged among tagged": dict(above=[over(tags=[FLOATED]), dict(over(), address="0x998")]),
+        "a pinned window": dict(above=[over(tags=[FLOATED], pinned=True)]),
+        "a fullscreen window beside": dict(above=[over(tags=[FLOATED])], beside=[elsewhere]),
+        "an untagged window over another part": dict(
+            above=[over(tags=[FLOATED]), client(address="0x998", at=[180, 230], size=[40, 40], floating=True)]),
+        "a layer as well": dict(above=[over(tags=[FLOATED])], layers=bar),
+        "focus refused": dict(above=[over(tags=[FLOATED])], focus_moves=False),
+    }
+    for name, case in refused.items():
+        dispatches, buttons = pressed_over(fixture.agent, **case)
+        assert RAISE not in dispatches and buttons == [], (name, dispatches, buttons)
+
+
+@test
+def a_window_of_the_expected_process_is_streamed(fixture):
+    stream = fixture.stream(pid=4242)
+    stream.expect(FRAME)
+    stream.eof()
+    assert stream.wait() == (0, "")
+
+
+@test
+def an_address_taken_by_another_process_is_refused(fixture):
+    # The second look, once events are heard, finds another owner.
+    fixture.hypr.after["j/clients"] = lambda: setattr(fixture.hypr, "clients", [client(pid=4243)])
+    status, out, err = fixture.run("--wayland-display", "wayland-test", "--instance", "test",
+                                   "--window", ADDRESS, "--pid", "4242")
+    assert (status, out, err) == (1, b"", "wayland-bridge-agent: selected Hyprland window belongs to another process\n")
+
+
+
+@test
+def an_address_reused_mid_stream_is_refused(fixture):
+    stream = fixture.stream()
+    stream.eof()
+    assert stream.wait() == (0, "")
+    refusal = "wayland-bridge-agent: selected Hyprland window belongs to another process\n"
+    for act in (
+        lambda s: s.key(0x61, True),
+        lambda s: s.resize(120, 80),
+        lambda s: s.motion(5, 6),
+    ):
+        with Fixture(fixture.agent) as other:
+            other.hypr.active = ADDRESS
+            stream = other.stream(allow_input=True, pid=4242)
+            stream.expect(FRAME)
+            other.hypr.clients = [client(pid=4243)]
+            act(stream)
+            assert stream.wait() == (1, refusal)
+            assert other.wayland.keys() == []
+    # With the event socket gone, no close is heard: the owner is still checked.
+    with Fixture(fixture.agent) as other:
+        stream = other.stream(pid=4242)
+        stream.expect(FRAME)
+        for listener in other.hypr._listeners:
+            listener.shutdown(socket.SHUT_RDWR)
+        other.hypr.clients = [client(pid=4243)]
+        assert stream.wait() == (1, refusal)
 
 @test
 def standard_streams_are_left_blocking(fixture):

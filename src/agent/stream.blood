@@ -22,6 +22,8 @@ priv struct Stream {
     allow_input: bool
     input: input.State
     events: hypr.Events
+    /// The process given with `--pid`.
+    owner: Option<i64>
     consumer: transport.Consumer
     out: transport.Outbox
     inbox: std.bytes.Bytes
@@ -115,14 +117,46 @@ priv fn Stream.scroll(mut s: Stream) needs { sys.Shim, std.os.Libc, std.sys.Cloc
     }
 }
 
-/// Ask Hyprland for a window whose frames are `width` by `height`.
-priv fn Stream.resize(mut s: Stream, width: u32, height: u32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
-    let percent: u64 = if s.hyprland.window(s.window)? is .Some(client) {
-        s.hyprland.scale_percent(client)
-    } else {
-        100
+priv fn Stream.owns(s: Stream, client: hypr.Client) fails { sys.Failed } {
+    if s.owner is .Some(pid) { client.check_owner(pid)? }
+}
+
+/// The selected window as Hyprland has it now.
+priv fn Stream.client(s: Stream) -> Option<hypr.Client> needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let found = s.hyprland.window(s.window)?
+    if found is .Some(client) { s.owns(client)? }
+    found
+}
+
+/// Without the event socket a close goes unheard, and the address can be given
+/// to another process's window, which must not be shown as this one.
+priv fn Stream.check_owner_unheard(mut s: Stream) -> Step needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    if s.owner.is_none() || s.events.fd() >= 0 { return .Go }
+    if s.client()? is .None {
+        s.release()
+        return s.destroyed()?
     }
+    .Go
+}
+
+/// Ask Hyprland for a window whose frames are `width` by `height`. A tiled
+/// window is sized by the layout, so it is floated first.
+/// A fullscreen or maximized window on the workspace, and a tiled group, are
+/// left alone: the stream goes on at the size the window has.
+priv fn Stream.resize(mut s: Stream, width: u32, height: u32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let clients = s.hyprland.clients()?
+    let .Some(index) = hypr.index_of(clients, s.window)? else { return }
+    s.owns(clients[index])?
+    if hypr.fullscreen_beside(clients, index) { return }
+    if !clients[index].floating {
+        // Floating one window of a group floats them all.
+        if clients[index].grouped > 1i64 { return }
+        s.hyprland.float_window(s.address)?
+        s.hyprland.tag_window(s.address)?
+    }
+    let percent = s.hyprland.scale_percent(clients[index])
     s.hyprland.resize_window(s.address, hypr.unscaled(width, percent), hypr.unscaled(height, percent))?
+    s.input.resized()
 }
 
 /// Apply the consumer packets that have arrived, in order. Wheel steps with
@@ -191,7 +225,7 @@ priv fn Stream.hyprland_events(mut s: Stream, move events: Vec<hypr.Event>) -> S
 /// A capture failed: the window closed, was hidden, or the compositor refused.
 priv fn Stream.capture_failed(mut s: Stream) -> Step needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     s.failures = std.num.min(s.failures + 1, 255)
-    let .Some(client) = s.hyprland.window(s.window)? else {
+    let .Some(client) = s.client()? else {
         s.release()
         return s.destroyed()?
     }
@@ -209,7 +243,7 @@ priv fn Stream.capture_failed(mut s: Stream) -> Step needs { sys.Shim, std.os.Li
 }
 
 priv fn Stream.check_hidden(mut s: Stream) -> Step needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
-    let .Some(client) = s.hyprland.window(s.window)? else {
+    let .Some(client) = s.client()? else {
         s.release()
         return s.destroyed()?
     }
@@ -236,6 +270,8 @@ priv fn Stream.turn(mut s: Stream, mut scratch: std.bytes.Bytes, mut arrived: Ve
     if s.consumer.negotiated && !s.consumer.paused && !s.hidden && !s.wayland.capturing() &&
         now >= s.last_capture + FRAME_NS {
         s.last_capture = now
+        let step = s.check_owner_unheard()?
+        if !(step is .Go) { return step }
         s.wayland.start_capture(s.window)
     }
     s.wayland.flush()?
@@ -392,7 +428,7 @@ priv fn set_nonblocking(fd: i32) -> i32 needs { sys.Shim, std.os.Libc } fails { 
 
 /// Stream one window until EOF, its destruction or a termination signal. The
 /// result is the number of the signal to die by.
-pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, generation: u64, allow_input: bool) -> Option<i32> needs { sys.Shim, std.os.Libc, std.sys.Clock, std.sys.Signals } fails { sys.Failed } {
+pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, pid: Option<i64>, generation: u64, allow_input: bool) -> Option<i32> needs { sys.Shim, std.os.Libc, std.sys.Clock, std.sys.Signals } fails { sys.Failed } {
     if !target.is_listed() {
         fail sys.Failed { reason: "selected Hyprland window is not mapped" }
     }
@@ -408,11 +444,21 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, gene
     let hello = std.bytes.Bytes.new()
     transport.encode(generation, 0, .Hello { capabilities: offered }, mut hello)?
     let events = hyprland.listen()
+    // Again now that a close would be heard: an address is reused.
+    if pid is .Some(expected) {
+        let .Some(now) = hyprland.window(window)? else {
+            fail sys.Failed { reason: "selected Hyprland window was not found" }
+        }
+        now.check_owner(expected)?
+    }
+    let input = input.State.new(address, window, std.sys.Clock.now())
+    if pid is .Some(expected) { input.owned_by(expected) }
     let s = Stream {
+        owner: pid
         hyprland: hyprland
         wayland: session
         allow_input: allow_input
-        input: input.State.new(address, window, std.sys.Clock.now())
+        input: input
         events: events
         consumer: transport.Consumer.new(generation, offered)
         out: transport.Outbox.new(hello)
