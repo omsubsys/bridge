@@ -1568,6 +1568,91 @@ def a_press_raises_a_sized_window_over_bridge_windows_only(fixture):
         assert RAISE not in dispatches and buttons == [], (name, dispatches, buttons)
 
 
+BRING_UP = [
+    FLOAT[0], "resizewindowpixel exact 96 64,address:0x12345678", "movewindowpixel exact 100 200,address:0x12345678",
+    FLOAT[1], RAISE,
+]
+
+
+def covered_tiled(fixture, above=None, own=None):
+    """A stream of a tiled window that `above` covers at the pointer."""
+    fixture.hypr.clients = [client(**(own or {}))] + (above if above is not None else [over(tags=[FLOATED])])
+    fixture.hypr.active = "0x999"
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    stream.motion(5, 6)
+    return stream
+
+
+@test
+def a_press_floats_a_covered_tiled_window_where_it_is(fixture):
+    stream = covered_tiled(fixture)
+    scroll(stream)
+    stream.motion(6, 6)
+    stream.motion(5, 6)
+    settled_key = lambda: typed(fixture, stream)
+    fixture.hypr.active = ADDRESS
+    settled_key()
+    assert not [d for d in fixture.hypr.dispatches() if d.startswith("setfloating")], "floated without a press"
+    click(stream)
+    settled_key()
+    assert fixture.wayland.buttons() == [(LEFT_BUTTON, 1), (LEFT_BUTTON, 0)], fixture.wayland.buttons()
+    acted_on = [d for d in fixture.hypr.dispatches() if not d.startswith(("focuswindow", "movecursor"))]
+    assert acted_on == BRING_UP, acted_on
+
+
+@test
+def a_covered_tiled_window_stays_tiled_unless_it_may_be_raised(fixture):
+    stream = fixture.stream()
+    stream.eof()
+    assert stream.wait() == (0, "")
+    bar = {"A": {"levels": {"2": [{"x": 0, "y": 0, "w": 1280, "h": 300}]}}}
+    elsewhere = client(address="0x888", at=[700, 700], size=[10, 10], fullscreen=2)
+    refused = {
+        "an untagged window": dict(above=[over()]),
+        "an untagged window over another part": dict(
+            above=[over(tags=[FLOATED]), client(address="0x998", at=[180, 230], size=[40, 40], floating=True)]),
+        "a pinned window": dict(above=[over(tags=[FLOATED], pinned=True)]),
+        "a fullscreen window beside": dict(above=[over(tags=[FLOATED], allowedOverFullscreen=True), elsewhere]),
+        "a group": dict(own=dict(grouped=["0x12345678", "0x777"])),
+        "a layer": dict(layers=bar),
+        "focus refused": dict(focus=False),
+    }
+    for name, case in refused.items():
+        with Fixture(fixture.agent) as other:
+            other.hypr.focus_moves = case.get("focus", True)
+            if "layers" in case:
+                other.hypr.replies["j/layers"] = json.dumps(case["layers"]).encode()
+            stream = covered_tiled(other, case.get("above"), case.get("own"))
+            click(stream)
+            stream.eof()  # read after the press; a resize marker would float the window
+            status, errors = stream.wait()
+            assert status == 0 and "dropped a button press" in errors, (name, errors)
+            dispatches = other.hypr.dispatches()
+            assert not other.wayland.buttons(), name
+            assert not [d for d in dispatches if d.startswith(("setfloating", "alterzorder"))], (name, dispatches)
+
+
+@test
+def a_window_that_cannot_be_brought_up_as_it_was_gets_no_press(fixture):
+    stream = fixture.stream()
+    stream.eof()
+    assert stream.wait() == (0, "")
+    for refused, moved in ((("alterzorder",), False), (("setfloating",), False), ((), True)):
+        with Fixture(fixture.agent) as other:
+            other.hypr.refused = refused
+            stream = covered_tiled(other)
+            if moved:
+                other.hypr.after["dispatch tagwindow"] = lambda: other.hypr.clients[0].update(at=[140, 200])
+            click(stream)
+            stream.key(0x61, True)
+            until(lambda: other.hypr.dispatches(), "the press")
+            stream.eof()
+            status, errors = stream.wait()
+            assert status == 0 and "dropped a button press" in errors, (refused, moved, errors)
+            assert not other.wayland.buttons(), (refused, moved)
+
+
 @test
 def a_window_of_the_expected_process_is_streamed(fixture):
     stream = fixture.stream(pid=4242)

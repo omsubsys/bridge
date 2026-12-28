@@ -174,7 +174,8 @@ Floating windows can cover one another, so a button press on a covered part of a
 window the consumer has sized raises it first, but only if it has the focus and
 every window above it that overlaps it anywhere, not only at the point, is a
 floating, unpinned window with that tag. Dialogs and other windows that float by
-themselves never have it. Otherwise the press is dropped, as is a press while
+themselves never have it. A tiled window covered only by such windows is
+floated where it is first. Otherwise the press is dropped, as is a press while
 Hyprland refuses the window focus. The tag is a hint: any program of the same
 user can set it. It stays on the window after the stream ends, so a window later
 tiled and floated again by hand still counts.

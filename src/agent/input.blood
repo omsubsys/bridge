@@ -159,6 +159,15 @@ priv struct View {
     focused: bool
     /// Raising the window would uncover the position and nothing else.
     raisable: bool
+    /// The window is tiled, and floating it where it is and raising it would.
+    floatable: bool
+    /// A bridge agent floated the window.
+    tagged: bool
+    /// The window's desktop position and size.
+    left: i64
+    top: i64
+    width: i64
+    height: i64
     follows: bool
     /// The pointer is at the position.
     there: bool
@@ -217,6 +226,12 @@ priv fn State.look(s: State, h: hypr.Hyprland, x: u32, y: u32) -> Option<View> n
         exposed: hypr.under_pointer(scene.clients, index, scene.monitors, scene.layers, global_x, global_y)
         focused: scene.active == .Some(s.address)
         raisable: hypr.may_raise(scene.clients, index, scene.monitors, scene.layers, global_x, global_y)
+        floatable: hypr.may_float_and_raise(scene.clients, index, scene.monitors, scene.layers, global_x, global_y)
+        tagged: scene.clients[index].tagged
+        left: scene.clients[index].x
+        top: scene.clients[index].y
+        width: scene.clients[index].width
+        height: scene.clients[index].height
         follows: scene.follows
         there: scene.pointer == .Some((global_x, global_y))
         pointer: scene.pointer
@@ -284,6 +299,32 @@ pub fn State.scroll(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, 
     }
 }
 
+/// Float a tiled window where it is and raise it. `.None`, having said why,
+/// when the press at `x, y` must be dropped: something could not be done, or the
+/// position is no longer the same place in the window. The stream goes on.
+priv fn State.bring_up(mut s: State, mut h: hypr.Hyprland, x: u32, y: u32, was: View) -> Option<View> needs { sys.Shim, std.os.Libc, std.sys.Clock } {
+    try {
+        h.float_window(s.address)?
+        // Floating restores the size and position the window last had.
+        h.resize_window(s.address, was.width.to_u64(), was.height.to_u64())?
+        h.place_window(s.address, was.left, was.top)?
+        h.tag_window(s.address)?
+        h.raise_window(s.address)?
+        let now = s.view(h, x, y)?
+        if now.width != was.width || now.height != was.height || now.x - now.left != was.x - was.left ||
+            now.y - now.top != was.y - was.top || now.left != was.left || now.top != was.top {
+            s.dropped("a button press: the window moved when it was floated")
+            return .None
+        }
+        .Some(now)
+    } catch {
+        sys.Failed { .. } => {
+            s.dropped("a button press: the window could not be brought to the front")
+            .None
+        }
+    }
+}
+
 priv fn State.click(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, button: u8, pressed: bool) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     if button > 3 {
         fail sys.Failed { reason: "only core buttons 1 through 5 are supported" }
@@ -304,9 +345,14 @@ priv fn State.click(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, 
         // kept them apart. A press brings its own window to the front of them,
         // once it has the focus: Hyprland refuses that under a modal dialog, a
         // session lock or a launcher, and answers that all is well.
-        if !view.exposed && view.focused && view.raisable && s.sized {
+        if !view.exposed && view.focused && view.raisable && (s.sized || view.tagged) {
             h.raise_window(s.address)?
             view = s.view(h, x, y)?
+        }
+        // A tiled window is under every floating one, so it has to float first.
+        if !view.exposed && view.focused && view.floatable {
+            let .Some(afloat) = s.bring_up(mut h, x, y, view) else { return }
+            view = afloat
         }
         // A press on a covered part of the window is dropped.
         if !view.exposed {

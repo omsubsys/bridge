@@ -115,7 +115,11 @@ only if the window has the focus and every window above it that overlaps it
 anywhere is a floating, unpinned one with the tag, since raising lifts it over
 all of them. It is never raised over a dialog or other window that floated by
 itself, over a fullscreen or pinned window, or where a layer surface or the
-monitor edge is in the way. The press is dropped instead, as is any press while
+monitor edge is in the way. A tiled window covered in this way, which need not
+have been resized, is floated at its own position and size, tagged and raised,
+under the same conditions and unless it is in a group; the press is delivered
+only if the position is still the same place in the window. Motion and scrolling
+never float it. Otherwise the press is dropped, as is any press while
 Hyprland refuses the window focus. Any program of the same user can set the tag.
 It is not removed when the stream ends: another stream may hold the same window,
 and a reconnected one would not set it again.
