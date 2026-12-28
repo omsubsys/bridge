@@ -308,21 +308,40 @@ pub fn under_pointer(clients: Vec<Client>, own: u64, monitors: Vec<Monitor>, lay
     true
 }
 
-/// Whether raising `clients[own]` would uncover `x, y` without putting it over
-/// anything it should stay under: every window there must be one that a bridge
-/// agent floated. Dialogs float by themselves, so they are never among those.
-/// Any program of the same user can set the tag, so it only narrows the choice.
+/// Whether `clients[i]`, with its border and group bar, lies over any part of
+/// `clients[own]`.
+priv fn overlaps(clients: Vec<Client>, i: u64, own: u64) -> bool {
+    let c = clients[i].clone()
+    let o = clients[own].clone()
+    let edge: i64 = if c.floating { std.num.max(EDGE, c.grab) } else { 0 }
+    let bar: i64 = if c.floating { c.bar } else { 0 }
+    c.x - edge < o.x + o.width && o.x < c.x + c.width + edge &&
+        c.y - bar - edge < o.y + o.height && o.y < c.y + c.height + edge
+}
+
+/// Whether raising `clients[own]` would uncover `x, y` without burying anything
+/// it should stay under. Raising lifts it over every floating window, so each
+/// one above it that it overlaps anywhere must be one that a bridge agent
+/// floated. Dialogs float by themselves, so they are never among those. Any
+/// program of the same user can set the tag, so it only narrows the choice.
 pub fn may_raise(clients: Vec<Client>, own: u64, monitors: Vec<Monitor>, layers: Vec<Area>, x: i64, y: i64) -> bool {
     if !reachable(clients, own, monitors, layers, x, y) { return false }
     if !clients[own].floating || clients[own].fullscreen != 0i64 { return false }
     // Raising also puts a window over a fullscreen one.
     if fullscreen_beside(clients, own) { return false }
+    let base = level(clients, own)
     let found = false
     for i in 0..clients.len() {
-        if !covers(clients, i, own, monitors, x, y) { continue }
-        if !clients[i].tagged || !clients[i].floating || clients[i].pinned { return false }
-        if level(clients, i) != level(clients, own) { return false }
-        found = true
+        if i == own || !clients[i].mapped || clients[i].hidden || !shown(clients[i], monitors) { continue }
+        let other = level(clients, i)
+        if !(other > base || (other == base && clients[i].floating && i > own)) { continue }
+        if !overlaps(clients, i, own) { continue }
+        if !clients[i].tagged || !clients[i].floating || clients[i].pinned || clients[i].fullscreen != 0i64 { return false }
+        if covers(clients, i, own, monitors, x, y) {
+            // Raising cannot pass a window of a higher layer.
+            if other != base { return false }
+            found = true
+        }
     }
     found
 }

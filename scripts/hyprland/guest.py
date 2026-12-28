@@ -817,6 +817,33 @@ def never_raises_over_a_window_the_bridge_did_not_float(windows):
 
 
 @check
+def never_raises_over_an_untagged_window_that_overlaps_elsewhere(windows):
+    window, log = windows.viewer("/tmp/under.log")
+    bridge, _ = windows.viewer("/tmp/bridge.log")
+    prompt, _ = windows.viewer("/tmp/prompt.log")
+    under, over = Agent(window).ready(), Agent(bridge).ready()
+    for agent, target, width, height in ((under, window, 600, 400), (over, bridge, 250, 300)):
+        agent.send(RESIZE, struct.pack("<II", width, height))
+        until(lambda: find(target["address"])["size"] == [width, height] or agent.process.poll() is not None, "the size")
+    for target in (window, bridge):
+        dispatch(f"hl.dsp.window.move({{window = 'address:{target['address']}', x = 100, y = 100, relative = false}})")
+    # Over the right of the streamed window, away from the click.
+    float_at(prompt, 500, 100, 300, 250)
+    focus(window)
+    under.motion(100, 100)
+    under.click()
+    under.key(0x61, True)
+    under.key(0x61, False)
+    until(lambda: keys(log(), 0) or under.process.poll() is not None, "the key after the click")
+    alive(under)
+    order = [c["address"] for c in clients()]
+    assert order.index(prompt["address"]) > order.index(window["address"]), order
+    assert ("272", "1") not in buttons(log()), log()
+    under.stop()
+    over.stop()
+
+
+@check
 def resizes_nothing_while_a_window_is_fullscreen(windows):
     window, _ = windows.terminal()
     other, _ = windows.open(["foot", "sh", "-c", "sleep 60"], lambda: True)

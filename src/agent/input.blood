@@ -313,6 +313,13 @@ priv fn State.click(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, 
             s.dropped("a button press: something else is at the position")
             return
         }
+        // Hyprland refuses the focus under a modal dialog, a session lock or a
+        // launcher that holds the keyboard. Nothing is held, so the release
+        // does nothing either.
+        if !view.focused {
+            s.dropped("a button press: the window could not be focused")
+            return
+        }
         // A pointer lock leaves the pointer where it was. Anywhere else, short of
         // the position, something else moved it.
         let held = true
@@ -323,7 +330,8 @@ priv fn State.click(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, 
             held = view.there || view.pointer == before
         }
         if !view.focused {
-            fail sys.Failed { reason: "selected window is not focused" }
+            s.dropped("a button press: the window lost the focus")
+            return
         }
         if !view.landed || !held {
             s.dropped("a button press: the pointer is not on the window")

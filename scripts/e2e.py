@@ -766,12 +766,19 @@ def scroll_to_an_unfocused_window_needs_the_pointer_to_follow(fixture):
 
 
 @test
-def a_press_is_refused_unless_focus_took_effect(fixture):
+def a_press_is_dropped_unless_focus_took_effect(fixture):
     fixture.hypr.focus_moves = False
     stream = pointed(fixture)
-    stream.button(1, True)
-    assert stream.wait() == (1, "wayland-bridge-agent: selected window is not focused\n")
+    click(stream)
+    settled(fixture, stream)
     assert not fixture.wayland.buttons()
+    # Nothing is held, and the stream carries on once focus is allowed again.
+    fixture.hypr.focus_moves = True
+    click(stream)
+    settled(fixture, stream)
+    assert fixture.wayland.buttons() == [(LEFT_BUTTON, 1), (LEFT_BUTTON, 0)], fixture.wayland.buttons()
+    stream.eof()
+    assert stream.wait() == (0, "wayland-bridge-agent: dropped a button press: the window could not be focused\n")
 
 
 @test
@@ -1551,6 +1558,8 @@ def a_press_raises_a_sized_window_over_bridge_windows_only(fixture):
         "one untagged among tagged": dict(above=[over(tags=[FLOATED]), dict(over(), address="0x998")]),
         "a pinned window": dict(above=[over(tags=[FLOATED], pinned=True)]),
         "a fullscreen window beside": dict(above=[over(tags=[FLOATED])], beside=[elsewhere]),
+        "an untagged window over another part": dict(
+            above=[over(tags=[FLOATED]), client(address="0x998", at=[180, 230], size=[40, 40], floating=True)]),
         "a layer as well": dict(above=[over(tags=[FLOATED])], layers=bar),
         "focus refused": dict(above=[over(tags=[FLOATED])], focus_moves=False),
     }
