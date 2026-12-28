@@ -18,6 +18,8 @@ pub struct State {
     priv position: Option<(u32, u32)>
     /// The size of the last frame sent, which pointer coordinates are in.
     priv frame: Option<(u32, u32)>
+    /// The consumer has sized the window, so it floats among others that do.
+    priv sized: bool
     priv locked: u32
     priv started: u64
     /// When a dropped input was last reported, or 0, and how many since.
@@ -33,6 +35,7 @@ pub fn State.new(address: u64, window: u32, started: u64) -> State {
         buttons: Vec.new<u8>()
         position: .None
         frame: .None
+        sized: false
         locked: 0
         started: started
         said: 0
@@ -86,6 +89,11 @@ pub fn State.release(mut s: State, mut w: wayland.Session) needs { std.sys.Clock
     w.modifiers(s.depressed(), s.locked)
 }
 
+/// The consumer has given the window a size from now on.
+pub fn State.resized(mut s: State) {
+    s.sized = true
+}
+
 /// Pointer coordinates are in the last frame sent from now on.
 pub fn State.framed(mut s: State, width: u32, height: u32) {
     s.frame = .Some((width, height))
@@ -131,6 +139,8 @@ priv struct View {
     /// Nothing is over the window there, so the pointer reaches it.
     exposed: bool
     focused: bool
+    /// The window floats, so it can be raised.
+    floating: bool
     follows: bool
     /// The pointer is at the position.
     there: bool
@@ -187,6 +197,7 @@ priv fn State.look(s: State, h: hypr.Hyprland, x: u32, y: u32) -> Option<View> n
         landed: landed
         exposed: hypr.under_pointer(scene.clients, index, scene.monitors, scene.layers, global_x, global_y)
         focused: scene.active == .Some(s.address)
+        floating: scene.clients[index].floating
         follows: scene.follows
         there: scene.pointer == .Some((global_x, global_y))
         pointer: scene.pointer
@@ -268,6 +279,12 @@ priv fn State.click(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, 
         let view = s.view(h, x, y)?
         if !view.focused {
             h.focus_window(s.address)?
+            view = s.view(h, x, y)?
+        }
+        // Windows the consumers sized float over one another, where the layout
+        // kept them apart. A press brings its own window to the front.
+        if !view.exposed && view.floating && s.sized {
+            h.raise_window(s.address)?
             view = s.view(h, x, y)?
         }
         // A press on a covered part of the window is dropped.

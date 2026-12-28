@@ -165,7 +165,9 @@ compositor failure cannot guarantee input cleanup.
 
 `Resize { width, height }` is available when `CAP_RESIZE` is negotiated and the
 consumer is not paused. The size is in frame pixels. A tiled window is sized by
-Hyprland's layout, so the agent floats it first and leaves it floating.
+Hyprland's layout, so the agent floats it first and leaves it floating. Floating
+windows can cover one another, so a button press on a covered part of a window
+the consumer has sized raises it first.
 
 `--pid PID`, with `--window`, refuses a window that process does not own.
 Hyprland reuses the addresses of closed windows, so a caller that chose a

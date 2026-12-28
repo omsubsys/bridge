@@ -1468,6 +1468,19 @@ def a_tiled_window_is_floated_before_it_is_resized(fixture):
 
 
 @test
+def a_press_raises_a_sized_window_that_another_covers(fixture):
+    fixture.hypr.clients = [client(floating=True), over()]
+    fixture.hypr.active = "0x999"
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    stream.resize(96, 64)
+    stream.motion(5, 6)
+    stream.button(1, True)
+    until(lambda: (LEFT_BUTTON, 1) in fixture.wayland.buttons(), "press")
+    assert "alterzorder top,address:0x12345678" in fixture.hypr.dispatches()
+
+
+@test
 def a_window_of_the_expected_process_is_streamed(fixture):
     stream = fixture.stream(pid=4242)
     stream.expect(FRAME)

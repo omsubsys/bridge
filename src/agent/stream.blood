@@ -126,6 +126,7 @@ priv fn Stream.resize(mut s: Stream, width: u32, height: u32) needs { sys.Shim, 
         percent = s.hyprland.scale_percent(client)
     }
     s.hyprland.resize_window(s.address, hypr.unscaled(width, percent), hypr.unscaled(height, percent))?
+    s.input.resized()
 }
 
 /// Apply the consumer packets that have arrived, in order. Wheel steps with

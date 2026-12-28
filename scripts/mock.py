@@ -429,11 +429,18 @@ class Hyprland:
             if command.startswith("focuswindow address:"):
                 if self.focus_moves:
                     self.active = command.split(":", 1)[1]
-            elif command.startswith("setfloating address:"):
-                self.clients[0]["floating"] = True
+            elif command.startswith("alterzorder top,address:"):
+                target = command.split(":", 1)[1]
+                self.clients.sort(key=lambda c: c["address"] == target)  # later floating windows are on top
+            elif command.startswith("setfloating address:") and self.resizes:
+                target = command.split(":", 1)[1]
+                for c in self.clients:
+                    c["floating"] = c["floating"] or c["address"] == target
             elif command.startswith("resizewindowpixel exact ") and self.resizes:
                 width, height = command.split(" ")[2], command.split(" ")[3].split(",")[0]
-                self.clients[0]["size"] = [int(width), int(height)]
+                for c in self.clients:
+                    if c["address"] == command.split(":", 1)[1]:
+                        c["size"] = [int(width), int(height)]
         return (self.dispatch_reply + "\n").encode()
 
 
@@ -444,6 +451,7 @@ def from_lua(command):
         (r"hl\.dsp\.cursor\.move\(\{x = (-?\d+), y = (-?\d+)\}\)", r"movecursor \1 \2"),
         (r"hl\.dsp\.window\.resize\(\{x = (\d+), y = (\d+), relative = false, window = 'address:(\w+)'\}\)",
          r"resizewindowpixel exact \1 \2,address:\3"),
+        (r"hl\.dsp\.window\.alter_zorder\(\{window = 'address:(\w+)', mode = 'top'\}\)", r"alterzorder top,address:\1"),
         (r"hl\.dsp\.window\.float\(\{window = 'address:(\w+)', action = 'set'\}\)", r"setfloating address:\1"),
     ):
         if match := re.fullmatch(pattern_, command):

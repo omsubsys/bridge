@@ -104,7 +104,9 @@ Consumer `Resize { width, height }` is available only when `CAP_RESIZE` was
 negotiated and the consumer has not paused. It asks Hyprland to resize the
 selected window to the logical size matching those frame pixels; the next
 capture reports the actual dimensions. A tiled window is floated first, and
-stays floating, because the layout would otherwise decide its size.
+stays floating, because the layout would otherwise decide its size. After a
+resize, a button press on a part of the window that another floating window
+covers raises it first.
 
 ## Input contract
 

@@ -767,6 +767,25 @@ def floats_a_tiled_window_to_resize_it(windows):
 
 
 @check
+def a_click_reaches_a_sized_window_under_another(windows):
+    window, log = windows.viewer()
+    other, _ = windows.terminal()
+    under, over = Agent(window).ready(), Agent(other).ready()
+    for agent, target in ((under, window), (over, other)):
+        agent.send(RESIZE, struct.pack("<II", 600, 400))
+        until(lambda: find(target["address"])["size"] == [600, 400] or agent.process.poll() is not None, "the size")
+    for target in (window, other):
+        dispatch(f"hl.dsp.window.move({{window = 'address:{target['address']}', x = 100, y = 100, relative = false}})")
+    focus(other)
+    under.motion(300, 200)
+    under.click()
+    until(lambda: ("272", "1") in buttons(log()) or under.process.poll() is not None, "the click")
+    alive(under)
+    under.stop()
+    over.stop()
+
+
+@check
 def drops_an_unknown_keysym_and_keeps_typing(windows):
     window, log = windows.viewer()
     focus(window)
