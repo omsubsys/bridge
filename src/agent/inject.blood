@@ -19,6 +19,16 @@ const SHIFT_L: u32 = 0xffe1
 const SHIFT_R: u32 = 0xffe2
 const NUM_LOCK: u32 = 0xff7f
 const SCROLL_LOCK: u32 = 0xff14
+/// How many keycodes a transport gives symbols before it reuses one. A client
+/// that falls this many new characters behind reads the wrong one.
+const MAX_MAPPED: u64 = 32
+
+/// A keycode this transport gave a symbol.
+@derive(Copy)
+priv struct Mapped {
+    keysym: u32
+    keycode: u8
+}
 
 @derive(Copy)
 priv struct Held {
@@ -61,6 +71,8 @@ pub struct Injector {
     priv owner: u32
     priv names: x11.Names
     priv keys: Vec<Held>
+    /// Least recently typed first.
+    priv mapped: Vec<Mapped>
     priv buttons: Vec<protocol.Button>
     /// The last motion pointed off screen, so the pointer is not where the
     /// consumer thinks it is and a press would land somewhere else.
@@ -77,7 +89,7 @@ pub struct Injector {
 
 /// An injector for view-only streams. It never holds anything.
 pub fn disabled(window: u32) -> Injector {
-    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, xwayland: false, owner: 0, names: x11.no_names(), keys: Vec.new<Held>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0, quiet_until: 0 }
+    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, xwayland: false, owner: 0, names: x11.no_names(), keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0, quiet_until: 0 }
 }
 
 pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs { std.sys.Env, std.os.Libc } fails { x11.Unavailable } {
@@ -88,7 +100,7 @@ pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs {
     let names = x11.recover_input(mut d, xtest, owner)?
     let xwayland = x11.is_xwayland(mut d)
     if xwayland { x11.spend_first_key(mut d, xtest)? }
-    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: xwayland, owner: owner, names: names, keys: Vec.new<Held>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0 }
+    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: xwayland, owner: owner, names: names, keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0 }
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
@@ -113,6 +125,20 @@ pub fn Injector.release_keys(mut i: Injector, mut d: x11.Display) needs { std.os
     i.add_key_releases(mut releases, d.root)
     let _ = releases.send(mut d)?
     i.keys.clear()
+}
+
+/// Empty the keycodes this transport mapped. Only as it ends: a client may look
+/// a key up long after it was released.
+pub fn Injector.unmap(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
+    if i.mapped.is_empty() { return }
+    x11.grab_server(mut d)?
+    for m in i.mapped.view_of() {
+        let atom = i.names.atom(.Mapped, m.keycode)
+        // Another agent may have taken the keycode over since.
+        if !x11.mapped_by_other(mut d, atom, i.owner)? { x11.unmap(mut d, atom, m.keycode)? }
+    }
+    x11.ungrab_server(mut d)?
+    i.mapped.clear()
 }
 
 priv fn Injector.add_key_releases(i: Injector, mut releases: x11.Batch, root: u32) {
@@ -384,7 +410,7 @@ priv fn Injector.ignored(mut i: Injector, what: str) needs { std.sys.Clock, std.
     let now = std.sys.Clock.now()
     if now < i.quiet_until { return }
     i.quiet_until = now + WARN_EVERY_NS
-    std.sys.Stdio.eprintln("x11-bridge-agent: ignored a press of a $what that is already down")
+    std.sys.Stdio.eprintln("x11-bridge-agent: ignored a press of $what")
 }
 
 /// The keycode that produces `keysym` without modifiers.
@@ -404,7 +430,74 @@ priv fn level_zero(map: x11.Keymap, min_keycode: u8, keysym: u32) -> Option<u8> 
     .None
 }
 
-priv fn Injector.key(mut i: Injector, mut d: x11.Display, keysym: u32, pressed: bool) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+/// A character's keysym in the form keymaps use, or `.None` for one that does
+/// not stand for a character: Latin-1, the euro sign, or 0x01000000 + code point.
+priv fn character(keysym: u32) -> Option<u32> {
+    if (keysym >= 0x20 && keysym <= 0x7e) || (keysym >= 0xa0 && keysym <= 0xff) || keysym == 0x20ac { return .Some(keysym) }
+    if keysym < 0x01000000 || keysym > 0x0110ffff { return .None }
+    let point = keysym - 0x01000000
+    if point < 0x100 { return character(point) }
+    if point >= 0xd800 && point <= 0xdfff { return .None }
+    .Some(keysym)
+}
+
+/// The keycode to press for `keysym`, and whether it has to be mapped first.
+/// `.None` when it cannot be typed.
+priv fn Injector.keycode_for(mut i: Injector, mut d: x11.Display, keyboard: x11.Keyboard, keysym: u32) -> Option<(u8, bool)> needs { std.os.Libc } fails { x11.Unavailable } {
+    let min = d.min_keycode
+    // Our own first. One that reads empty stays listed, so that it is emptied
+    // at the end, and is mapped again when typed.
+    for n in 0..i.mapped.len() {
+        let m = i.mapped[n]
+        if m.keysym != keysym { continue }
+        let kept = x11.only_symbol(keyboard.map, min, m.keycode, keysym)
+        if kept || (x11.no_symbol(keyboard.map, min, m.keycode) && !keyboard.is_down(m.keycode)) {
+            let _ = i.mapped.remove(n) ?? m
+            i.mapped.push(m)
+            return .Some((m.keycode, !kept))
+        }
+    }
+    let typed = character(keysym)
+    if level_zero(keyboard.map, min, keysym) is .Some(code) {
+        // Another agent's mapping can vanish before the client looks it up.
+        if typed.is_none() || !x11.only_symbol(keyboard.map, min, code, keysym) ||
+            !x11.mapped_by_other(mut d, i.names.atom(.Mapped, code), i.owner)? { return .Some((code, false)) }
+    }
+    if typed.is_none() { return .None }
+    if i.mapped.len() < MAX_MAPPED && i.spare(keyboard, min) is .Some(code) {
+        i.mapped.push(Mapped { keysym: keysym, keycode: code })
+        return .Some((code, true))
+    }
+    for n in 0..i.mapped.len() {
+        let m = i.mapped[n]
+        // Not one that is down, or that something else has given a symbol.
+        if keyboard.is_down(m.keycode) ||
+            !(x11.only_symbol(keyboard.map, min, m.keycode, m.keysym) || x11.no_symbol(keyboard.map, min, m.keycode)) { continue }
+        let _ = i.mapped.remove(n) ?? m
+        i.mapped.push(Mapped { keysym: keysym, keycode: m.keycode })
+        return .Some((m.keycode, true))
+    }
+    .None
+}
+
+/// The highest keycode that stands for nothing, is not down and is not listed.
+priv fn Injector.spare(i: Injector, keyboard: x11.Keyboard, min_keycode: u8) -> Option<u8> {
+    let at: u64 = 256
+    while at > min_keycode.to_u64() {
+        at -= 1
+        let code = at.to_u8()
+        if !x11.no_symbol(keyboard.map, min_keycode, code) || keyboard.is_down(code) { continue }
+        let listed = false
+        for m in i.mapped.view_of() {
+            if m.keycode == code { listed = true }
+        }
+        if !listed { return .Some(code) }
+    }
+    .None
+}
+
+priv fn Injector.key(mut i: Injector, mut d: x11.Display, raw: u32, pressed: bool) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+    let keysym = character(raw) ?? raw
     let found: Option<u64> = .None
     for n in 0..i.keys.len() {
         if i.keys[n].keysym == keysym { found = .Some(n) }
@@ -434,10 +527,13 @@ priv fn Injector.key(mut i: Injector, mut d: x11.Display, keysym: u32, pressed: 
         return
     }
     let keyboard = x11.keyboard(mut d)?
-    let .Some(keycode) = level_zero(keyboard.map, d.min_keycode, keysym) else { fail x11.Unavailable {} }
+    let .Some((keycode, map)) = i.keycode_for(mut d, keyboard, keysym)? else {
+        i.ignored("a key that cannot be typed")
+        return
+    }
     // A key held elsewhere, perhaps left down by a killed agent, is not adopted.
     if keyboard.is_down(keycode) {
-        i.ignored("key")
+        i.ignored("a key that is already down")
         return
     }
     let modifiers = i.modifiers_for(keyboard, d.min_keycode, keysym, keycode)
@@ -456,6 +552,11 @@ priv fn Injector.key(mut i: Injector, mut d: x11.Display, keysym: u32, pressed: 
     // A modifier pressed alone shows whether XTEST sets modifiers, unless it was
     // already in effect. Judging each one again undoes a wrong reading.
     let watch = modifiers != 0 && alone && !i.xwayland
+    if map {
+        // Recorded first, in the write that maps it, as for a held key.
+        before.record_mapped(d.root, i.owner, i.names.atom(.Mapped, keycode), keysym)
+        before.map(keycode, keysym)
+    }
     before.record(d.root, i.owner, i.names.atom(.Key, keycode))
     let after = x11.batch()
     if watch {
@@ -509,7 +610,7 @@ priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geome
     if found.is_none() {
         // Held elsewhere, so not adopted.
         if (pointer.mask & (1u16 << (7u16 + button.to_u16()))) != 0 {
-            i.ignored("button")
+            i.ignored("a button that is already down")
             return
         }
         i.buttons.push(button)
@@ -525,4 +626,17 @@ test "keysyms resolve at level zero only" {
     assert level_zero(map, 8, 0x41).is_none()
     assert level_zero(map, 8, 0).is_none()
     assert level_zero(x11.Keymap { per: 0, symbols: [] }, 8, 0x61).is_none()
+}
+
+test "characters are Latin-1 or code points" {
+    assert character(0xe9) == .Some(0xe9)
+    assert character(0x010000e9) == .Some(0xe9)
+    assert character(0x010020ac) == .Some(0x010020ac)
+    assert character(0x20ac) == .Some(0x20ac)
+    assert character(0xffe1).is_none()
+    assert character(0x1f).is_none()
+    assert character(0x0100000a).is_none()
+    assert character(0x0100d800).is_none()
+    assert character(0x01110000).is_none()
+    assert character(0x1234567).is_none()
 }

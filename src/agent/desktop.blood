@@ -427,13 +427,27 @@ priv fn consumer_left() -> bool needs { std.os.Libc } {
     fds.items[0].revents != 0
 }
 
+priv fn owners_of(mut d: x11.Display, res: u8, windows: Vec<u32>) -> Vec<u32> needs { std.os.Libc } fails { x11.Unavailable } {
+    let owners = Vec.new<u32>()
+    for window in windows {
+        if x11.owner_pid(mut d, res, window)? is .Some(pid) { owners.push(pid) }
+    }
+    owners
+}
+
+/// Whether a window of the process `pid` belongs to this launch, or to the
+/// running application whose processes are `owners`. `watch` announces and
+/// `attach` accepts by this one rule.
+priv fn belongs_to_launch(mut d: x11.Display, window: u32, pid: u32, token: str, owners: Vec<u32>, owner: Option<persistent.Owner>) -> bool needs { std.sys.Fs, std.os.Libc } fails { x11.Unavailable } {
+    let ours = owners.contains(pid) || has_marker(pid, token)
+    if owner is .Some(special) { return (ours || special.owns(pid)) && special.allows(mut d, window)? }
+    ours
+}
+
 /// Print each new window of this launch until all are gone or the consumer
 /// leaves. `initial` holds windows of an application that was already running.
 priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner: Option<persistent.Owner>, launched: Option<u32>, mut wayland: Native) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
-    let owners = Vec.new<u32>()
-    for window in initial {
-        if x11.owner_pid(mut d, res, window)? is .Some(pid) { owners.push(pid) }
-    }
+    let owners = owners_of(mut d, res, initial)?
     let known = Vec.new<u32>()
     // One process can own several unrelated documents. Those already open are
     // not part of this launch, so only later windows are announced.
@@ -458,12 +472,7 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
             if attrs.class != INPUT_OUTPUT { continue }
             if !known.contains(window) && attrs.map_state != VIEWABLE { continue }
             let .Some(pid) = x11.owner_pid(mut d, res, window)? else { continue }
-            let ours = owners.contains(pid) || has_marker(pid, token)
-            if owner is .Some(special) {
-                if !(ours || special.owns(pid)) || !special.allows(mut d, window)? { continue }
-            } else if !ours {
-                continue
-            }
+            if !belongs_to_launch(mut d, window, pid, token, owners, owner)? { continue }
             current.push(window)
             if !known.contains(window) { announce(window)? }
         }
@@ -666,6 +675,13 @@ priv fn attach_native(token: str, window: u32, id: Option<str>) needs { std.sys.
     native.hand_off(window, pid)?
 }
 
+/// A top-level window on screen, the only kind `watch` newly announces.
+priv fn is_shown(mut d: x11.Display, window: u32) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    if !x11.top_level_windows(mut d)?.contains(window) { return false }
+    let .Some(attrs) = x11.get_window_attributes(mut d, window)? else { return false }
+    attrs.class == INPUT_OUTPUT && attrs.map_state == VIEWABLE
+}
+
 /// Stream a window after checking that it belongs to this launch, or to the
 /// running application `id`.
 priv fn attach(mut d: x11.Display, res: u8, token: str, window: u32, id: Option<str>) needs { std.sys.Host, std.os.Libc } fails { x11.Unavailable, protocol.Error, std.os.Errno, stream.Stopped } {
@@ -675,15 +691,18 @@ priv fn attach(mut d: x11.Display, res: u8, token: str, window: u32, id: Option<
     if window == d.root || x11.checked(mut d, x11.select_events(window, STRUCTURE_NOTIFY))? != 0 {
         fail stream.Stopped { reason: "Window no longer belongs to this launch." }
     }
-    let owned = if x11.owner_pid(mut d, res, window)? is .Some(pid) { has_marker(pid, token) } else { false }
-    if app is .Some(running) {
-        let owner = persistent.of(running)?
-        if owner.special() && !owned {
-            if x11.owner_pid(mut d, res, window)? is .Some(pid) { owned = owner.owns(pid) }
-        }
-        owned = owned && owner.allows(mut d, window)?
-        if !owned && !owner.special() {
-            owned = existing_windows(mut d, res, running, owner)?.contains(window)
+    let rule: Option<persistent.Owner> = if app is .Some(running) { .Some(persistent.of(running)?) } else { .None }
+    let owned = false
+    if x11.owner_pid(mut d, res, window)? is .Some(pid) {
+        owned = belongs_to_launch(mut d, window, pid, token, Vec.new<u32>(), rule)?
+        // A running application's windows, and what `watch` would announce
+        // beside them, such as the menus no window manager lists.
+        if !owned && app is .Some(running) {
+            if rule is .Some(owner) && !owner.special() {
+                let existing = existing_windows(mut d, res, running, owner)?
+                owned = existing.contains(window) || (is_shown(mut d, window)? &&
+                    belongs_to_launch(mut d, window, pid, token, owners_of(mut d, res, existing)?, rule)?)
+            }
         }
     }
     if !owned { fail stream.Stopped { reason: "Window no longer belongs to this launch." } }

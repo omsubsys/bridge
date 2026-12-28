@@ -35,6 +35,7 @@ x.XChangeWindowAttributes(d, w, c.c_ulong(1 << 9), attributes)
 x.XMapRaised(d, w)
 x.XSync(d, 0)
 print("mapped", flush=True)
+print(w.value, flush=True)
 time.sleep(60)
 """
 
@@ -727,6 +728,154 @@ class GrabCounter:
         self.path.unlink(missing_ok=True)
 
 
+def keymap(env):
+    """The server's symbols, one list per keycode."""
+    return json.loads(server_query(env, (
+        "x.XGetKeyboardMapping.restype=c.POINTER(c.c_ulong); "
+        "x.XGetKeyboardMapping.argtypes=[c.c_void_p,c.c_ubyte,c.c_int,c.c_void_p]; n=c.c_int(); "
+        "m=x.XGetKeyboardMapping(d,8,248,c.byref(n)); "
+        "print([[m[k*n.value+i] for i in range(n.value) if m[k*n.value+i]] for k in range(248)])")))
+
+
+def check_unmapped_keys(env, work):
+    """Characters the keymap lacks are typed, and the keymap is put back."""
+    target = Events(env, work, "blood-unicode", "200x150+50+50")
+    streams = []
+    try:
+        before = keymap(env)
+
+        def connect():
+            subprocess.run(["xdotool", "windowfocus", "--sync", str(target.xid)], env=env, check=True, timeout=5)
+            stream = Stream(env, target.xid, allow_input=True)
+            streams.append(stream)
+            stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+            stream.frame()
+            return stream
+
+        def tap(stream, keysym):
+            stream.send(INPUT, payload=key(keysym, 1))
+            stream.send(INPUT, payload=key(keysym, 0))
+
+        def arrived(text, times=1):
+            data = " ".join(f"{b:02x}" for b in text.encode())
+            want = f"XLookupString gives {len(text.encode())} bytes: ({data})"
+            settle(lambda: sum(want in r for r in target.records("KeyPress")) >= times,
+                   f"{text} did not arrive\n{target.path.read_text(errors='replace')[-2000:]}")
+
+        stream = connect()
+        # é, its code point form, the euro sign and a CJK character.
+        for keysym, text, times in ((0xe9, "é", 1), (0x010000e9, "é", 2), (0x010020ac, "€", 1), (0x01004e2d, "中", 1)):
+            tap(stream, keysym)
+            arrived(text, times)
+        assert keymap(env) != before and any("_MAPPED_" in r for r in records(env)), records(env)
+        print("characters without a key arrive")
+
+        for impossible in (0x1234567, 0xffc9, 0x0100d800):
+            tap(stream, impossible)
+        tap(stream, 0x61)
+        arrived("a")
+        os.set_blocking(stream.process.stderr.fileno(), False)
+        log = stream.process.stderr.read() or b""
+        assert log.count(b"ignored a press of a key that cannot be typed") == 1, log
+        print("a key that cannot be typed is ignored")
+
+        # A second agent does not rely on the first one's keycode.
+        second = connect()
+        tap(second, 0xe9)
+        arrived("é", 3)
+        assert stream.close() == 0
+        tap(second, 0xe9)
+        arrived("é", 4)
+        assert second.close() == 0
+        assert keymap(env) == before and records(env) == [], (records(env), keymap(env))
+        print("each agent puts back what it mapped")
+
+        stream = connect()
+        stream.send(INPUT, payload=key(0xdf, 1))
+        arrived("ß")
+        stream.process.kill()
+        stream.process.wait(timeout=5)
+        stream.close()
+        assert keymap(env) != before
+        stream = connect()
+        settle(lambda: keymap(env) == before and records(env) == [], "a killed agent's keycode stayed mapped")
+        assert stream.close() == 0
+        print("the next agent restores a killed agent's keycode")
+
+        stream = connect()
+        stream.send(INPUT, payload=key(0xffe1, 1))
+        for keysym, text in ((0xfc, "Ü"), (0xff, "Ÿ"), (0x010003b1, "Α")):
+            tap(stream, keysym)
+            arrived(text)
+        tap(stream, 0xdf)
+        arrived("ß", 2)
+        stream.send(INPUT, payload=key(0xffe1, 0))
+        tap(stream, 0xfc)
+        arrived("ü")
+        tap(stream, 0xc9)
+        arrived("É")
+        print("Shift capitalises a mapped letter, and a capital needs none")
+
+        def typed(stream, keysym, text):
+            count = lambda: sum(f'"{text}"' in r for r in target.records("KeyPress"))
+            had = count()
+            tap(stream, keysym)
+            settle(lambda: count() > had, f"{text} did not arrive again")
+
+        def keycode_with(keysym):
+            return next((n + 8 for n, symbols in enumerate(keymap(env)) if symbols[:1] == [keysym]), None)
+
+        stream.send(INPUT, payload=key(0xe9, 1))
+        arrived("é", 5)
+        held = keycode_with(0xe9)
+        for point in range(0x4e00, 0x4e28):
+            tap(stream, 0x01000000 + point)
+            arrived(chr(point))
+        assert keycode_with(0xe9) == held and sum("_MAPPED_" in r for r in records(env)) == min(32, sum(not k for k in before)), records(env)
+        stream.send(INPUT, payload=key(0xe9, 0))
+        settle(lambda: any("(c3 a9)" in r and f"keycode {held} " in r for r in target.records("KeyRelease")),
+               "the held key was not released")
+        assert stream.close() == 0
+        assert keymap(env) == before and records(env) == [], (records(env), keymap(env))
+        print("more characters than spare keycodes arrive, and a held one keeps its own")
+
+        def change(keycode, keysym):
+            server_query(env, (
+                f"s=(c.c_ulong*1)({keysym}); x.XChangeKeyboardMapping(d,{keycode},1,s,1); x.XSync(d,0)"))
+
+        def xdotool(*args):
+            subprocess.run(["xdotool", *args], env=env, check=True, timeout=5)
+
+        spare = max(n + 8 for n, symbols in enumerate(before) if not symbols)
+        stream = connect()
+        xdotool("keydown", str(spare))
+        typed(stream, 0xe9, "é")
+        xdotool("keyup", str(spare))
+        used = keycode_with(0xe9)
+        assert used != spare, used
+        print("a spare keycode that is down is passed over")
+
+        change(used, 0)
+        typed(stream, 0xe9, "é")
+        assert keycode_with(0xe9) == used
+        change(used, 0x71)
+        assert stream.close() == 0
+        assert 0x71 in keymap(env)[used - 8] and records(env) == [], records(env)
+        change(used, 0)
+        assert keymap(env) == before
+        print("somebody else's remap is kept")
+    finally:
+        for stream in streams:
+            if stream.process.poll() is None:
+                stream.process.kill()
+        target.stop()
+    # The window manager is slow for a while after so many keymap changes.
+    last = Events(env, work, "blood-caught-up", "200x150+50+50")
+    settle(lambda: subprocess.run(["xdotool", "windowfocus", "--sync", str(last.xid)], env=env, timeout=5,
+                                  stderr=subprocess.DEVNULL).returncode == 0, "the window manager did not catch up")
+    last.stop()
+
+
 def check_release_paths(env, spawn, work):
     """Every way out releases what the transport holds."""
     def xdotool(*args):
@@ -1220,7 +1369,7 @@ def check_input(env, spawn, work):
         stream.close()
         print("pause and focus loss release held input")
 
-        for bad in (motion(500, 500), button(6, 1), key(0x1234567, 1)):
+        for bad in (motion(500, 500), button(6, 1)):
             stream = connect()
             stream.send(INPUT, payload=bad)
             assert stream.process.wait(timeout=10) != 0, f"accepted {bad!r}"
@@ -2822,6 +2971,44 @@ def check_desktop(env, spawn, work):
     child.terminate()
     print("open reuses a running application")
 
+    # xterm's Ctrl+click menu is override-redirect: no client list has it.
+    first = Watch(env, "launch", token, "term.desktop")
+    main = first.window()
+    assert main, "xterm was not reported"
+    second = Watch(env, "open", other, "term.desktop")
+    assert second.window(), "the running xterm was not reused"
+
+    def xdotool(*args):
+        subprocess.run(["xdotool", *args], env=env, check=True, timeout=5)
+
+    xdotool("windowactivate", "--sync", str(main))
+    xdotool("mousemove", "--window", str(main), "40", "40", "keydown", "ctrl", "mousedown", "1")
+    menu = first.window()
+    assert menu and second.window() == menu, "the menu was not announced to both"
+
+    def attached(owner, xid):
+        stream = Stream(env, xid, allow_input=True,
+                        command=[BLOOD_AGENT, "--desktop", "attach-app", owner, str(xid), "term.desktop"])
+        assert stream.close() == 0
+
+    attached(token, menu)
+    print("a launched application's menu is streamed")
+    attached(other, menu)
+    print("a reused application's menu is streamed")
+    xdotool("mouseup", "1", "keyup", "ctrl")
+    stranger = subprocess.Popen(
+        [sys.executable, "-I", "-c", POPUP], env=env, stdout=subprocess.PIPE, text=True)
+    assert stranger.stdout.readline().strip() == "mapped"
+    unrelated = stranger.stdout.readline().strip()
+    for owner in (token, other):
+        refused = desktop("attach-app", owner, unrelated, "term.desktop")
+        assert refused.returncode != 0 and b"no longer belongs" in refused.stderr, refused
+    stranger.kill()
+    stranger.wait(timeout=5)
+    print("another process's popup is refused")
+    assert second.finish()[0] == 0 and first.finish()[0] == 0
+    subprocess.run(["xkill", "-id", str(main)], env=env, check=True, timeout=5, stdout=subprocess.DEVNULL)
+
     # Without DISPLAY the session comes from systemd.
     tools = os.path.join(work, "tools")
     os.mkdir(tools)
@@ -3984,6 +4171,7 @@ def main():
         check_race_limit(env, spawn)
         check_slow_refusals(env, spawn)
         check_input(env, spawn, work)
+        check_unmapped_keys(env, work)
         check_release_paths(env, spawn, work)
         check_child_focus(env, work, wm)
         check_grabs(env, work)
