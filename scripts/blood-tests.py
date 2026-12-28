@@ -800,11 +800,79 @@ def check_unmapped_keys(env, work):
         settle(lambda: keymap(env) == before and records(env) == [], "a killed agent's keycode stayed mapped")
         assert stream.close() == 0
         print("the next agent restores a killed agent's keycode")
+
+        stream = connect()
+        stream.send(INPUT, payload=key(0xffe1, 1))
+        for keysym, text in ((0xfc, "Ü"), (0xff, "Ÿ"), (0x010003b1, "Α")):
+            tap(stream, keysym)
+            arrived(text)
+        tap(stream, 0xdf)
+        arrived("ß", 2)
+        stream.send(INPUT, payload=key(0xffe1, 0))
+        tap(stream, 0xfc)
+        arrived("ü")
+        tap(stream, 0xc9)
+        arrived("É")
+        print("Shift capitalises a mapped letter, and a capital needs none")
+
+        def typed(stream, keysym, text):
+            count = lambda: sum(f'"{text}"' in r for r in target.records("KeyPress"))
+            had = count()
+            tap(stream, keysym)
+            settle(lambda: count() > had, f"{text} did not arrive again")
+
+        def keycode_with(keysym):
+            return next((n + 8 for n, symbols in enumerate(keymap(env)) if symbols[:1] == [keysym]), None)
+
+        stream.send(INPUT, payload=key(0xe9, 1))
+        arrived("é", 5)
+        held = keycode_with(0xe9)
+        for point in range(0x4e00, 0x4e28):
+            tap(stream, 0x01000000 + point)
+            arrived(chr(point))
+        assert keycode_with(0xe9) == held and sum("_MAPPED_" in r for r in records(env)) == min(32, sum(not k for k in before)), records(env)
+        stream.send(INPUT, payload=key(0xe9, 0))
+        settle(lambda: any("(c3 a9)" in r and f"keycode {held} " in r for r in target.records("KeyRelease")),
+               "the held key was not released")
+        assert stream.close() == 0
+        assert keymap(env) == before and records(env) == [], (records(env), keymap(env))
+        print("more characters than spare keycodes arrive, and a held one keeps its own")
+
+        def change(keycode, keysym):
+            server_query(env, (
+                f"s=(c.c_ulong*1)({keysym}); x.XChangeKeyboardMapping(d,{keycode},1,s,1); x.XSync(d,0)"))
+
+        def xdotool(*args):
+            subprocess.run(["xdotool", *args], env=env, check=True, timeout=5)
+
+        spare = max(n + 8 for n, symbols in enumerate(before) if not symbols)
+        stream = connect()
+        xdotool("keydown", str(spare))
+        typed(stream, 0xe9, "é")
+        xdotool("keyup", str(spare))
+        used = keycode_with(0xe9)
+        assert used != spare, used
+        print("a spare keycode that is down is passed over")
+
+        change(used, 0)
+        typed(stream, 0xe9, "é")
+        assert keycode_with(0xe9) == used
+        change(used, 0x71)
+        assert stream.close() == 0
+        assert 0x71 in keymap(env)[used - 8] and records(env) == [], records(env)
+        change(used, 0)
+        assert keymap(env) == before
+        print("somebody else's remap is kept")
     finally:
         for stream in streams:
             if stream.process.poll() is None:
                 stream.process.kill()
         target.stop()
+    # The window manager is slow for a while after so many keymap changes.
+    last = Events(env, work, "blood-caught-up", "200x150+50+50")
+    settle(lambda: subprocess.run(["xdotool", "windowfocus", "--sync", str(last.xid)], env=env, timeout=5,
+                                  stderr=subprocess.DEVNULL).returncode == 0, "the window manager did not catch up")
+    last.stop()
 
 
 def check_release_paths(env, spawn, work):

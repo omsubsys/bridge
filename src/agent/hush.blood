@@ -202,7 +202,7 @@ pub fn spend_first_key(mut d: Display, xtest: u8) needs { std.os.Libc } fails { 
 }
 
 /// The highest keycode that stands for nothing.
-pub fn key_without_symbols(map: Keymap, min_keycode: u8) -> Option<u8> {
+priv fn key_without_symbols(map: Keymap, min_keycode: u8) -> Option<u8> {
     if map.per == 0 { return .None }
     let key = map.symbols.len() / map.per
     while key > 0 {

@@ -73,7 +73,8 @@ affect delivery.
 
 A character with no key in the keymap, sent as a Latin-1 keysym or as
 `0x01000000` plus its code point, is typed by giving it an unused keycode with
-ChangeKeyboardMapping. Up to 32 keycodes are kept until the stream ends, so that
+ChangeKeyboardMapping, with its capital under Shift where a small letter has
+one. Up to 32 keycodes are kept until the stream ends, so that
 a slow client can still look a key up, then emptied; past that the least recently
 typed is reused. Every client on the display can read the characters so mapped.
 A root property names each mapped keycode, so the next agent that allows input

@@ -445,22 +445,16 @@ priv fn character(keysym: u32) -> Option<u32> {
 /// `.None` when it cannot be typed.
 priv fn Injector.keycode_for(mut i: Injector, mut d: x11.Display, keyboard: x11.Keyboard, keysym: u32) -> Option<(u8, bool)> needs { std.os.Libc } fails { x11.Unavailable } {
     let min = d.min_keycode
-    // Forget what something else has changed, as setxkbmap does.
-    let n: u64 = 0
-    while n < i.mapped.len() {
-        let m = i.mapped[n]
-        if x11.only_symbol(keyboard.map, min, m.keycode, m.keysym) {
-            n += 1
-        } else {
-            let _ = i.mapped.remove(n) ?? m
-        }
-    }
+    // Our own first. One that reads empty stays listed, so that it is emptied
+    // at the end, and is mapped again when typed.
     for n in 0..i.mapped.len() {
         let m = i.mapped[n]
-        if m.keysym == keysym {
+        if m.keysym != keysym { continue }
+        let kept = x11.only_symbol(keyboard.map, min, m.keycode, keysym)
+        if kept || (x11.no_symbol(keyboard.map, min, m.keycode) && !keyboard.is_down(m.keycode)) {
             let _ = i.mapped.remove(n) ?? m
             i.mapped.push(m)
-            return .Some((m.keycode, false))
+            return .Some((m.keycode, !kept))
         }
     }
     let typed = character(keysym)
@@ -470,17 +464,34 @@ priv fn Injector.keycode_for(mut i: Injector, mut d: x11.Display, keyboard: x11.
             !x11.mapped_by_other(mut d, i.names.atom(.Mapped, code), i.owner)? { return .Some((code, false)) }
     }
     if typed.is_none() { return .None }
-    let spare = x11.key_without_symbols(keyboard.map, min)
-    if i.mapped.len() < MAX_MAPPED && spare is .Some(code) {
+    if i.mapped.len() < MAX_MAPPED && i.spare(keyboard, min) is .Some(code) {
         i.mapped.push(Mapped { keysym: keysym, keycode: code })
         return .Some((code, true))
     }
     for n in 0..i.mapped.len() {
         let m = i.mapped[n]
-        if keyboard.is_down(m.keycode) { continue }
+        // Not one that is down, or that something else has given a symbol.
+        if keyboard.is_down(m.keycode) ||
+            !(x11.only_symbol(keyboard.map, min, m.keycode, m.keysym) || x11.no_symbol(keyboard.map, min, m.keycode)) { continue }
         let _ = i.mapped.remove(n) ?? m
         i.mapped.push(Mapped { keysym: keysym, keycode: m.keycode })
         return .Some((m.keycode, true))
+    }
+    .None
+}
+
+/// The highest keycode that stands for nothing, is not down and is not listed.
+priv fn Injector.spare(i: Injector, keyboard: x11.Keyboard, min_keycode: u8) -> Option<u8> {
+    let at: u64 = 256
+    while at > min_keycode.to_u64() {
+        at -= 1
+        let code = at.to_u8()
+        if !x11.no_symbol(keyboard.map, min_keycode, code) || keyboard.is_down(code) { continue }
+        let listed = false
+        for m in i.mapped.view_of() {
+            if m.keycode == code { listed = true }
+        }
+        if !listed { return .Some(code) }
     }
     .None
 }
