@@ -140,16 +140,17 @@ Terminal entries are those whose command runs `omarchy-agent`,
 `omarchy-launch-or-focus-tui`, `omarchy-launch-floating-terminal-with-presentation`
 or `xdg-terminal-exec`. For these alone, the launch gets the user manager's
 environment instead of the SSH login's, no X11 toolkit overrides, and its
-standard error is kept to explain a window that never appears. Only the first
-64 KiB are kept; the rest is read and discarded, so the terminal neither blocks
-nor fills `XDG_RUNTIME_DIR`.
+standard error is kept to explain a window that never appears. A second copy of
+the agent relays it, keeping the latest and never more than 64 KiB, so the
+terminal neither blocks nor fills `XDG_RUNTIME_DIR`.
 
 `hyprctl` gets half a second while X11 windows may be waiting and two seconds for
 a terminal entry, is left alone for two seconds after it hangs, and is asked once
 more before a launch is given up on. If it will not list the windows before
 opening a terminal entry that could be reused, `open` fails rather than start a
-second copy. An X11 application is never given a `WAYLAND_DISPLAY` its login did
-not have.
+second copy. A login without `DISPLAY` takes the desktop's variables,
+`WAYLAND_DISPLAY` included, from the user manager, as it always has; a login with
+a display has no `WAYLAND_DISPLAY` added to its X11 launches.
 
 Chromium and Omarchy web apps each run in their own data directory under
 `$XDG_DATA_HOME/omarchy-launchpad`, because Chromium would otherwise hand the

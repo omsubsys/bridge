@@ -3853,6 +3853,21 @@ def check_wayland(env, work):
         assert watch.line() == "wl:10" and watch.finish()[0] == 0
         print("a terminal's messages are bounded")
 
+        # However the messages arrive, the last one explains the failure.
+        program(tools / "noisy", "for i in $(seq 1 4000); do echo \"warning $i\" >&2; done\n"
+                                 "echo the real error >&2\n")
+        show()
+        failed = desktop("open", token, "noisy.desktop")
+        assert failed.returncode == 1 and failed.stderr.endswith(b"Last message: the real error\n"), failed
+        print("the last of many short lines explains a launch")
+
+        # gio's own message may arrive after it has exited.
+        program(tools / "gio", "(sleep 0.4; echo gio said why >&2) &\nexit 1\n")
+        failed = desktop("open", token, "noisy.desktop")
+        assert failed.returncode == 1 and failed.stderr.endswith(b"Last message: gio said why\n"), failed
+        (tools / "gio").unlink()
+        print("a late message from a failed gio launch is waited for")
+
         # A login with a display but no Hyprland variables gives X11 launches
         # what it gave them before.
         program(tools / "records", f"env > {home}/env.$$\nmv {home}/env.$$ {home}/launched.$$\nexec sleep 600\n")
