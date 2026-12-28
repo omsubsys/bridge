@@ -212,7 +212,7 @@ class Stream:
     def __init__(self, args, control=CONTROL, env=None):
         self.process = subprocess.Popen([AGENT, *args], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.kinds, self.titles, self.frame, self.generation, self.frames = [], [], None, None, 0
-        self.said = []
+        self.said, self.native = [], control == NATIVE_CONTROL
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
         self.listener = threading.Thread(target=lambda: self.said.extend(self.process.stderr), daemon=True)
@@ -349,6 +349,13 @@ class Desk:
 
     def close(self):
         for stream in self.streams:
+            # A virtual keyboard's keys outlive a killed client too, in every
+            # keyboard's state. The end of its input has the agent release them.
+            if stream.native and stream.process.poll() is None:
+                try:
+                    stream.eof()
+                except subprocess.TimeoutExpired:
+                    print("     a Wayland agent did not end with its input")
             if stream.process.poll() is None:
                 stream.process.kill()
                 stream.process.wait()
@@ -1616,6 +1623,47 @@ def a_native_window_loses_no_key(desk):
     stream = app.attach()
     for line in range(40):
         types_only_into(app, stream, other, f"Line_{line}")
+
+
+@check
+def a_native_stream_leaves_no_key_held(desk):
+    """However the consumer ends it, the next stream's press of the same key
+    arrives. Hyprland swallows one of a key it still counts as held."""
+    other, app = Terminal(desk, "native-new.desktop"), Terminal(desk, "native-new.desktop")
+
+    def holding():
+        stream = app.attach()
+        stream.click(*middle(stream))
+        until(lambda: active() == app.client["address"], "the click to focus")
+        before = app.typed()
+        stream.key(RETURN, True)
+        until(lambda: len(app.typed()) > len(before), f"the held key; {stream.error()}")
+        return stream
+
+    for ending in ("eof", "eof", "term", "hangup"):
+        stream = holding()
+        if ending == "eof":
+            stream.eof()
+        else:
+            stream.process.send_signal(signal.SIGTERM if ending == "term" else signal.SIGHUP)
+            stream.process.wait(8)
+        steady(app.typed, f"the repeats to stop after {ending}")
+        types_only_into(app, app.attach(), other, "after")
+
+    # Nothing can release it for an agent that is killed. Not a check of ours,
+    # but it explains what a check that kills one does to those after it.
+    stream = holding()
+    stream.process.kill()
+    stream.process.wait()
+    before = app.typed()
+    time.sleep(2)
+    print(f"     with its agent killed, a held key repeated {len(app.typed()) - len(before)} times in 2 s")
+    # Its next press is swallowed, and the release after that ends it.
+    stream = app.attach()
+    stream.click(*middle(stream))
+    stream.tap(RETURN)
+    steady(app.typed, "the repeats to stop", 1)
+    types_only_into(app, stream, other, "again")
 
 
 # The compositor.
