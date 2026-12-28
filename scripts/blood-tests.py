@@ -3800,6 +3800,70 @@ def check_wayland(env, work):
         (home / "broken").unlink()
         print("a launch without a window says why")
 
+        # Of several windows of a running application, the one last focused.
+        show(dict(window(6, first, "herdr"), focusHistoryID=4), dict(window(7, first, "herdr"), focusHistoryID=1),
+             dict(window(8, first, "herdr"), focusHistoryID=2))
+        watch = Watch(opted, "open", other, "herdr.desktop")
+        assert watch.line() == "wl:7" and watch.line(timeout=1) is None
+        assert watch.finish()[0] == 0
+        print("one window of a running Wayland application is shown")
+
+        # A slow hyprctl neither starts a second copy nor hides a window.
+        program(tools / "hyprctl", f"sleep 1\ncat {listing}\n")
+        watch = Watch(opted, "open", other, "herdr.desktop")
+        assert watch.line(timeout=10) == "wl:7" and not list(home.glob("launched.*"))
+        assert watch.finish()[0] == 0
+        program(tools / "hyprctl", f"sleep 3\ncat {listing}\n")
+        (home / "default").write_text("claude\n")
+        show()
+        watch = Watch(opted, "open", token, "agent.desktop")
+        assert watch.line() == "dock-new"
+        slow, _ = launched()
+        show(window(9, slow, "agent"))
+        assert watch.line(timeout=40) == "wl:9", "a window behind a slow hyprctl was given up on"
+        assert watch.finish()[0] == 0
+        (home / "default").unlink()
+        program(tools / "hyprctl", "exec sleep 600\n")
+        unknown = desktop("open", token, "herdr.desktop")
+        assert unknown.returncode == 1 and b"already open is unknown" in unknown.stderr, unknown
+        assert not list(home.glob("launched.*"))
+        program(tools / "hyprctl", f"cat {listing}\n")
+        print("a slow hyprctl neither duplicates nor loses a window")
+
+        # What a terminal writes is bounded, and never stops it.
+        program(tools / "noisy",
+                f"head -c 3000000 /dev/zero >&2 && echo ok > {home}/survived\nexec sleep 600\n")
+        program(tools / "omarchy-launch-terminal", f"echo $$ > {home}/terminal.pid\nexec {tools}/noisy\n")
+        entry("noisy.desktop", "Exec=omarchy-launch-terminal\nStartupWMClass=org.omarchy.noisy\n")
+        show()
+        watch = Watch(opted, "open", token, "noisy.desktop")
+        settle(lambda: (home / "survived").exists(), "a chatty program was blocked or killed")
+        terminal = int((home / "terminal.pid").read_text())
+        processes.append(terminal)
+        sizes = []
+        for link in Path("/proc").glob("[0-9]*/fd/*"):
+            try:
+                if "x11-bridge-" in os.readlink(link):
+                    sizes.append(os.stat(link).st_size)
+            except OSError:
+                pass
+        assert sizes and max(sizes) <= 65536, sizes
+        assert os.readlink(f"/proc/{terminal}/fd/2").startswith("pipe:")
+        show(window(10, terminal, "noisy"))
+        assert watch.line() == "wl:10" and watch.finish()[0] == 0
+        print("a terminal's messages are bounded")
+
+        # A login with a display but no Hyprland variables gives X11 launches
+        # what it gave them before.
+        program(tools / "records", f"env > {home}/env.$$\nmv {home}/env.$$ {home}/launched.$$\nexec sleep 600\n")
+        entry("records.desktop", "Exec=records\n")
+        bare = {k: v for k, v in opted.items() if k not in ("HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY")}
+        watch = Watch(bare, "open", token, "records.desktop")
+        _, variables = launched()
+        assert not {"WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "X11_BRIDGE_ADDED"} & set(variables), variables
+        watch.finish()
+        print("an X11 launch gains no Wayland display")
+
         # A hyprctl that hangs must not hold back X11 windows.
         program(tools / "hyprctl", "exec sleep 600\n")
         entry("x.desktop", "Exec=xev -name blood-beside-hyprctl -geometry 100x100+0+0\n")

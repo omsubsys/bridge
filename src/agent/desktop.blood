@@ -21,6 +21,9 @@ const MARKER: str = "X11_BRIDGE_LAUNCH_ID"
 /// Without it, nothing here differs from before they existed.
 const WAYLAND: str = "X11_BRIDGE_WAYLAND"
 const AGENT_NS: u64 = 5_000_000_000
+/// Names the variables added to this login for Hyprland, which X11 launches
+/// must not receive.
+const ADDED: str = "X11_BRIDGE_ADDED"
 
 /// What a client that asked for Wayland windows needs beside the X server.
 priv struct Native {
@@ -34,6 +37,9 @@ priv struct Native {
     /// The launched entry's window class, if it names one.
     class: Option<str>
     log: Option<launcher.Log>
+    /// Only a Wayland window can come of this launch, so asking Hyprland may
+    /// take longer.
+    terminal: bool
 }
 
 priv fn wayland_wanted() -> bool needs { std.sys.Env } {
@@ -49,6 +55,7 @@ priv fn native_session() -> Native needs { std.sys.Env, std.sys.Fs } {
         before: .None
         class: .None
         log: .None
+        terminal: false
     }
 }
 
@@ -100,12 +107,15 @@ priv fn import_compositor(mut env: Vec<str>, output: std.bytes.Bytes) -> bool {
     let _ = import_session(mut session, output)
     if launcher.value(session, "HYPRLAND_INSTANCE_SIGNATURE").is_empty() { return false }
     let names: Vec<str> = ["HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"]
+    let added = Vec.new<str>()
     for name in names {
         let value = launcher.value(session, name)
         if launcher.value(env, name).is_empty() && !value.is_empty() {
             spawn.set(mut env, name, value)
+            added.push(name.clone())
         }
     }
+    spawn.set(mut env, ADDED, std.text.join(added, ","))
     true
 }
 
@@ -140,9 +150,22 @@ priv fn enter_session() needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, s
 priv fn terminal_environment(token: str) -> Vec<str> needs { std.sys.Env, std.sys.Process } {
     let env = spawn.environment()
     if manager_environment(env) is .Some(manager) { launcher.desktop_environment(mut env, manager) }
-    env.retain { entry => !entry.starts_with("$WAYLAND=") }
+    env.retain { entry => !entry.starts_with("$WAYLAND=") && !entry.starts_with("$ADDED=") }
     spawn.set(mut env, MARKER, token)
     env
+}
+
+/// Take out what was added to reach Hyprland, so that an X11 launch gets the
+/// login's own environment.
+priv fn without_added(mut env: Vec<str>) {
+    let added = launcher.value(env, ADDED)
+    for name in added.split(",") {
+        if !name.is_empty() {
+            let prefix = "$name="
+            env.retain { entry => !entry.starts_with(prefix) }
+        }
+    }
+    env.retain { entry => !entry.starts_with("$ADDED=") }
 }
 
 priv fn find_app(id: str) -> entries.App needs { std.sys.Env, std.sys.Fs } fails { stream.Stopped } {
@@ -189,6 +212,7 @@ priv fn start_terminal(app: entries.App, token: str, mut wayland: Native) needs 
 priv fn start_app(app: entries.App, owner: persistent.Owner, token: str) -> Option<u32> needs { std.sys.Env, std.sys.Process, std.sys.ProcSys } fails { stream.Stopped } {
     let env = spawn.environment()
     env.retain { entry => !entry.starts_with("$WAYLAND=") }
+    without_added(mut env)
     spawn.set(mut env, MARKER, token)
     if owner.browser() is .Some(argv) {
         let pid = spawn.detach(argv, env) catch {
@@ -368,6 +392,18 @@ priv fn belongs(app: entries.App, window: native.Window) -> bool needs { std.sys
     native_matches(app, installed_program(app), window.class, running)
 }
 
+/// Of the running application's windows, the one that last had the focus: what
+/// Omarchy's launch-or-focus would show.
+priv fn most_recent(app: entries.App, windows: Vec<native.Window>) -> Option<native.Window> needs { std.sys.Env, std.sys.Fs } {
+    let best: Option<native.Window> = .None
+    for window in windows {
+        if window.hidden || !belongs(app, window) { continue }
+        let nearer = if best is .Some(found) { window.focus < found.focus } else { true }
+        if nearer { best = .Some(window.clone()) }
+    }
+    best
+}
+
 /// A window of the entry's class opened since the launch without its mark.
 priv fn opened_elsewhere(wayland: Native, latest: Vec<native.Window>, token: str) -> bool needs { std.sys.Fs } {
     let .Some(before) = wayland.before else { return false }
@@ -429,9 +465,18 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
         }
         known = move current
         // After the X11 windows, so a slow hyprctl never holds those back. When
-        // it does not answer, what was shown before still counts.
+        // it does not answer, what was shown before still counts. Before giving
+        // up on a launch it is asked once more.
+        let last = !appeared && known.is_empty() && std.sys.Clock.now() >= empty_since + FIRST_WINDOW_NS
+        let answered = false
         if wayland.active {
-            if wayland.compositor.windows() is .Some(windows) {
+            let answer = if last {
+                wayland.compositor.look(native.LAST_NS)
+            } else {
+                wayland.compositor.windows(if wayland.terminal { native.PATIENT_NS } else { native.QUICK_NS })
+            }
+            if answer is .Some(windows) {
+                answered = true
                 let present = Vec.new<u32>()
                 for window in windows {
                     let ours = wayland.reused.contains((window.id, window.pid)) || has_marker(window.pid, token)
@@ -453,9 +498,11 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
             empty_since = now
         } else if appeared && now >= empty_since + LAST_WINDOW_NS {
             return
-        } else if !appeared && now >= empty_since + FIRST_WINDOW_NS {
+        } else if last {
             if wayland.active {
-                let reason = if opened_elsewhere(wayland, latest, token) {
+                let reason = if !answered {
+                    "Hyprland did not list its windows, so a window may have opened unseen."
+                } else if opened_elsewhere(wayland, latest, token) {
                     "The application opened through a process that was already running, so its window cannot be identified."
                 } else {
                     "No window appeared for this launch."
@@ -513,8 +560,9 @@ priv fn open_agent(mut d: x11.Display, res: u8, token: str, id: str, agent: str)
     let wayland = native_session()
     let argv: Vec<str> = [found.0.clone(), agent.clone()]
     if wayland.active {
+        wayland.terminal = true
         wayland.class = app.startup_wm_class.clone()
-        if wayland.compositor.windows() is .Some(windows) { wayland.before = .Some(ids(windows)) }
+        if wayland.compositor.look(native.PATIENT_NS) is .Some(windows) { wayland.before = .Some(ids(windows)) }
         wayland.log = launcher.Log.create(token)
     }
     let pid: u32 = 0
@@ -552,17 +600,25 @@ priv fn open_app(mut d: x11.Display, res: u8, token: str, id: str, reuse: bool) 
     if existing.is_empty() {
         if wayland.active {
             wayland.class = app.startup_wm_class.clone()
-            if wayland.compositor.windows() is .Some(windows) {
+            wayland.terminal = !owner.special() && launcher.opens_terminal(app)
+            // A terminal is a Wayland window: without the list, a running one
+            // would be started a second time. An X11 launch must not wait.
+            let answer = if wayland.terminal && again {
+                wayland.compositor.ask()
+            } else {
+                wayland.compositor.windows(native.QUICK_NS)
+            }
+            if answer is .Some(windows) {
                 wayland.before = .Some(ids(windows))
                 if again && !owner.special() {
-                    for window in windows {
-                        if !window.hidden && belongs(app, window) { wayland.reused.push((window.id, window.pid)) }
-                    }
+                    if most_recent(app, windows) is .Some(window) { wayland.reused.push((window.id, window.pid)) }
                 }
+            } else if wayland.terminal && again {
+                fail stream.Stopped { reason: "Hyprland did not list its windows, so whether this application is already open is unknown. Try again." }
             }
         }
         if wayland.reused.is_empty() {
-            if wayland.active && !owner.special() && launcher.opens_terminal(app) {
+            if wayland.terminal {
                 start_terminal(app, token, mut wayland)?
             } else {
                 launched = start_app(app, owner, token)?
@@ -586,7 +642,7 @@ priv fn attach_native(token: str, window: u32, id: Option<str>) needs { std.sys.
     if !compositor.present() {
         fail stream.Stopped { reason: "Wayland windows need a Hyprland session with hyprctl." }
     }
-    let .Some(windows) = compositor.windows() else {
+    let .Some(windows) = compositor.ask() else {
         fail stream.Stopped { reason: "Hyprland did not list its windows." }
     }
     let found = Vec.new<native.Window>()
@@ -776,7 +832,12 @@ test "only what Wayland windows need is added to a session with a display" {
     let output = std.bytes.Bytes.new()
     output.push_str("DISPLAY=:0\0HYPRLAND_INSTANCE_SIGNATURE=abc\0WAYLAND_DISPLAY=wayland-1\0XDG_RUNTIME_DIR=/run\0")
     assert import_compositor(mut env, output)
-    assert env == ["DISPLAY=:7", "XDG_RUNTIME_DIR=/mine", "HYPRLAND_INSTANCE_SIGNATURE=abc", "WAYLAND_DISPLAY=wayland-1"]
+    assert env == [
+        "DISPLAY=:7", "XDG_RUNTIME_DIR=/mine", "HYPRLAND_INSTANCE_SIGNATURE=abc", "WAYLAND_DISPLAY=wayland-1",
+        "X11_BRIDGE_ADDED=HYPRLAND_INSTANCE_SIGNATURE,WAYLAND_DISPLAY"
+    ]
+    without_added(mut env)
+    assert env == ["DISPLAY=:7", "XDG_RUNTIME_DIR=/mine"]
     let none = std.bytes.Bytes.new()
     none.push_str("DISPLAY=:0\0")
     assert !import_compositor(mut env, none)
