@@ -1668,7 +1668,8 @@ def a_window_that_cannot_be_brought_up_as_it_was_gets_no_press(fixture):
             other.hypr.refused = refused
             stream = covered_tiled(other)
             if moved:
-                other.hypr.after["dispatch alterzorder"] = lambda: other.hypr.clients[0].update(at=[140, 200])
+                other.hypr.after["dispatch alterzorder"] = lambda: [
+                    c.update(at=[140, 200]) for c in other.hypr.clients if c["address"] == ADDRESS]
             click(stream)
             stream.key(0x61, True)
             until(lambda: other.hypr.dispatches(), "the press")
