@@ -18,6 +18,9 @@ missing X authority.
 `sh scripts/test-hyprland.sh` checks the agent against a real Hyprland with
 xterm, GTK 3 and Chromium under XWayland. It needs an x86-64 Linux host with
 the virtual display and input drivers loaded (`sudo modprobe -a vkms uinput`).
+It also builds `wayland-bridge-agent` at the commit named in that script, installs
+it beside this agent and checks the two together on native `foot` windows. The
+Omarchy launchers there are stand-ins, without `uwsm-app` or systemd.
 Set `XWAYLAND=24.1.15-1` to run it against that xorg-xwayland release.
 
 To extract the binary for the Docker host architecture, run
