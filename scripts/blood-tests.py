@@ -497,6 +497,76 @@ def check_damage(env, spawn):
     print("the focus is not looked at between every write")
 
 
+def check_held_focus(env, spawn):
+    """While a key is held, nothing asks for the focus in the middle of a frame,
+    and a focus loss still releases it during a write and during a capture."""
+    title, other = "blood-held", "blood-held-other"
+    child = spawn(["xlogo", "-title", title, "-geometry", "800x600+10+10"])
+    xid = wait_for_title(env, title)
+    bystander = spawn(["xlogo", "-title", other, "-geometry", "100x100+850+10"])
+    elsewhere = wait_for_title(env, other)
+    tree = subprocess.check_output(["xwininfo", "-children", "-id", str(xid)], env=env, text=True, timeout=5)
+    canvas = int(re.search(r"child.*\n\s+(0x[0-9a-f]+)", tree).group(1), 16)
+    proxy = GrabCounter(env, 93)
+
+    def focus(window):
+        subprocess.run(["xdotool", "windowfocus", "--sync", str(window)], env=env, check=True, timeout=5)
+
+    try:
+        focus(xid)
+        stream = Stream(env, xid, allow_input=True, command=[
+            BLOOD_AGENT, "--display", proxy.display, "--window", str(xid), "--allow-input"])
+        stream.send(HELLO, 0, struct.pack("<I", CONTROL))
+        stream.frame()
+
+        def hold():
+            focus(xid)
+            stream.send(INPUT, payload=key(0xffe1, 1))
+            settle(lambda: keys_down(env) != "[]", "the key was not pressed")
+            while not stream.quiet():
+                stream.read()
+
+        def start_frame(colour):
+            """Leave the agent in the writes of a frame, far larger than a pipe."""
+            repaint(env, canvas, colour)
+            assert stream.fill(32, time.monotonic() + 5), "no frame"
+
+        def drain():
+            while not stream.quiet():
+                stream.read()
+
+        hold()
+        start_frame(0xff0000)
+        asked, fd = len(proxy.requests), stream.process.stdout.fileno()
+        # Read slowly, for about a third of the 1.9 MB frame.
+        for _ in range(10):
+            time.sleep(0.02)
+            stream.pending += os.read(fd, 65536)
+        looked = sum(r[0] == 43 for r in proxy.requests[asked:])
+        # A scheduling hiccup may look like a stalled consumer once or twice.
+        assert looked <= 2, f"looked at the focus {looked} times during a frame"
+        focus(elsewhere)
+        settle(lambda: keys_down(env) == "[]", "a key stayed down during a frame")
+        drain()
+        print("a held key costs no request during a frame, and focus loss still releases it")
+
+        hold()
+        held = []
+        # The focus moves while the capture asks for the title; the key must be
+        # up before the capture asks for the image.
+        proxy.hooks[73] = lambda: held.append(keys_down(env))
+        proxy.hooks[20] = lambda: focus(elsewhere)
+        repaint(env, canvas, 0x00ff00)
+        settle(lambda: held, "no capture")
+        assert held == ["[]"], f"still held when the image was asked for: {held}"
+        assert stream.close() == 0
+        print("a focus loss releases held keys before a capture ends")
+    finally:
+        proxy.close()
+        child.terminate()
+        bystander.terminate()
+
+
 def motion(x, y):
     return struct.pack("<BII", 0, x, y)
 
@@ -590,6 +660,8 @@ class GrabCounter:
         # Run once, when the next image has been read but not yet delivered.
         self.after_image, self.image_asked = None, False
         self.before_grab = before_grab
+        # By opcode, each run once before the next such request is passed on.
+        self.hooks = {}
         self.grabs = self.writes = 0
         self.requests = []
         listed = subprocess.check_output(["xauth", "-f", env["XAUTHORITY"], "list"], text=True, timeout=5)
@@ -633,6 +705,8 @@ class GrabCounter:
                 if size == 0 or len(pending) < size:
                     break
                 self.requests.append(pending[:size])
+                if hook := self.hooks.pop(pending[0], None):
+                    hook()
                 if pending[0] == 73 and self.after_image:
                     self.image_asked = True
                 if pending[0] == 36:
@@ -3626,6 +3700,7 @@ def main():
 
         check_streaming(env, spawn)
         check_damage(env, spawn)
+        check_held_focus(env, spawn)
         check_stream_errors(env, spawn)
         check_interrupted_captures(env)
         check_resize_burst(env)
