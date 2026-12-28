@@ -44,22 +44,64 @@ pub fn detach(argv: Vec<str>, env: Vec<str>) -> u32 needs { std.sys.Process } fa
     release(move child)?
 }
 
-/// Runs its arguments with standard error going through a relay, which appends
-/// the first 64 KiB to where standard error was and then reads and discards the
-/// rest. So a program left running for days cannot fill the file, and never
-/// blocks or gets SIGPIPE. It takes no text but `argv`.
-const RELAY: str = "exec \"$$@\" 2> >(dd bs=512 count=128 >&2 2>/dev/null; exec cat >/dev/null 2>&1)"
+/// Runs its arguments with standard error going through `relay`, this program,
+/// which writes to where standard error was. It takes no text but `argv`.
+const RELAY: str = "exec \"$$@\" 2> >(exec \"$$0\" --relay-log >&2 2>/dev/null)"
+const O_WRONLY: i32 = 1
+const O_TRUNC: i32 = 512
+/// The most the relay leaves in the file, and the most it keeps of what came
+/// before when it starts the file again.
+const RELAY_LIMIT: u64 = 65536
+const RELAY_KEPT: u64 = 16384
 
-priv fn relayed(argv: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = ["bash", "--norc", "--noprofile", "-c", RELAY, "bash"]
+priv fn relayed(argv: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let relay = std.sys.Process.self_path()?
+    let out: Vec<str> = ["bash", "--norc", "--noprofile", "-c", RELAY, relay.clone()]
     for arg in argv { out.push(arg.clone()) }
     out
+}
+
+/// Empty the file standard output is. Opening it does that; the descriptor is
+/// not wanted, and kept ones would use up the limit after some 50 MB.
+priv fn empty_output() needs { std.os.Libc } {
+    if (try std.os.Libc.open("/proc/self/fd/1", O_WRONLY | O_TRUNC, 0u32)) is .Ok(opened) {
+        std.os.close_quiet(move std.os.from_raw(opened))
+    }
+}
+
+/// Copy standard input to standard output, a file opened for appending, until
+/// every writer has closed it. The file never holds more than `RELAY_LIMIT`
+/// bytes and always ends with the latest, so a program left running for days
+/// cannot fill it, and never blocks or gets SIGPIPE.
+pub fn relay() needs { std.os.Libc } {
+    let room = std.bytes.Bytes.zeroed(4096)
+    let tail = std.bytes.Bytes.new()
+    let written: u64 = 0
+    loop {
+        let space = room.slice_mut(0, 4096)
+        let n = std.os.Libc.read(0, mut space) catch { std.os.Errno { .. } => break }
+        if n <= 0i64 { break }
+        let count = n.to_u64()
+        if written + count > RELAY_LIMIT {
+            empty_output()
+            let _ = try std.os.Libc.write(1, tail.view_of())
+            written = tail.len()
+        }
+        let _ = try std.os.Libc.write(1, room.view_range(0, count))
+        written += count
+        tail.push_bytes(room.view_range(0, count))
+        if tail.len() > RELAY_KEPT {
+            let kept = std.bytes.Bytes.new()
+            kept.push_bytes(tail.view_range(tail.len() - RELAY_KEPT, tail.len()))
+            tail = move kept
+        }
+    }
 }
 
 /// Like `detach`, with what standard error gets first appended to the file at
 /// `errors`.
 pub fn detach_logged(argv: Vec<str>, env: Vec<str>, errors: str) -> u32 needs { std.sys.Process } fails { std.sys.IoError } {
-    let child = start(relayed(argv), env, .Null, .File { path: errors.clone(), append: true }, 0)?
+    let child = start(relayed(argv)?, env, .Null, .File { path: errors.clone(), append: true }, 0)?
     release(move child)?
 }
 
@@ -84,7 +126,7 @@ pub fn run(argv: Vec<str>, env: Vec<str>, timeout_ns: u64) -> Option<bool> needs
 /// Like `run`, with what standard error gets first appended to the file at
 /// `errors`, from the program and what it starts.
 pub fn run_logged(argv: Vec<str>, env: Vec<str>, timeout_ns: u64, errors: str) -> Option<bool> needs { std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError } {
-    let child = start(relayed(argv), env, .Null, .File { path: errors.clone(), append: true }, 0)?
+    let child = start(relayed(argv)?, env, .Null, .File { path: errors.clone(), append: true }, 0)?
     wait_for(move child, timeout_ns)?
 }
 

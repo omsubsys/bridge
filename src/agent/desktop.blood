@@ -186,7 +186,7 @@ priv fn explained(reason: str, log: Option<launcher.Log>) -> str needs { std.os.
 /// Start a terminal entry. It keeps the desktop's own toolkit settings, since a
 /// terminal is a Wayland window, and what it writes to standard error is kept to
 /// explain a missing window.
-priv fn start_terminal(app: entries.App, token: str, mut wayland: Native) needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc } fails { stream.Stopped } {
+priv fn start_terminal(app: entries.App, token: str, mut wayland: Native) needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { stream.Stopped } {
     let env = terminal_environment(token)
     let argv: Vec<str> = ["gio", "launch", app.path.clone()]
     wayland.log = launcher.Log.create(token)
@@ -204,7 +204,11 @@ priv fn start_terminal(app: entries.App, token: str, mut wayland: Native) needs 
     let .Some(started) = launch else {
         fail stream.Stopped { reason: "gio launch did not finish within 30 seconds and was stopped. The application may still be starting." }
     }
-    if !started { fail stream.Stopped { reason: explained("GIO could not launch the desktop entry.", wayland.log) } }
+    if !started {
+        // Its message goes through the relay, which may still be copying it.
+        if wayland.log is .Some(log) { log.settle() }
+        fail stream.Stopped { reason: explained("GIO could not launch the desktop entry.", wayland.log) }
+    }
 }
 
 /// Start an application so that it opens X11 windows this launch can recognise.

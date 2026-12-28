@@ -127,6 +127,20 @@ pub fn Log.unlink(log: Log) needs { std.os.Libc } {
     let _ = try std.os.Libc.unlink(log.path)
 }
 
+/// Waits, for a second at most, until something has been written to it and
+/// nothing more arrives for a tenth of a second.
+pub fn Log.settle(log: Log) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let fd = log.fd
+    let path = "/proc/self/fd/$fd"
+    let size: u64 = 0
+    for _ in 0..10 {
+        std.sys.Clock.sleep(std.time.millis(100))
+        let now = (try std.sys.Fs.read(path)).map({ move data => data.len() }).ok() ?? 0
+        if now > 0 && now == size { return }
+        size = now
+    }
+}
+
 /// The last thing written to it, as one short line.
 pub fn Log.last_line(log: Log) -> str needs { std.os.Libc } {
     let tail = std.bytes.Bytes.new()

@@ -21,6 +21,10 @@ priv fn work() -> u8 needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails 
     // A vanished consumer must surface as a write error, so cleanup still runs.
     std.sys.Process.ignore_sigpipe()
     let args = std.os.args()
+    if args.len() == 1 && args[0] == "--relay-log" {
+        spawn.relay()
+        return 0
+    }
     if args.len() > 0 && args[0] == "--desktop" {
         desktop.run(args.slice(1, args.len()))?
         return 0

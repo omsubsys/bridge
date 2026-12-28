@@ -3853,6 +3853,34 @@ def check_wayland(env, work):
         assert watch.line() == "wl:10" and watch.finish()[0] == 0
         print("a terminal's messages are bounded")
 
+        # Nor does the bound wear out: it is met every 48 KB or so, here some
+        # sixty times with sixteen open files allowed.
+        kept = home / "relay.log"
+        with open(kept, "ab") as out:
+            relay = subprocess.run(["bash", "-c", f"ulimit -n 16; exec {BLOOD_AGENT} --relay-log"], env=env,
+                                   input=b"x" * 3_000_000 + b"the end", stdout=out, timeout=30)
+        text = kept.read_bytes()
+        assert relay.returncode == 0 and len(text) <= 65536 and text.endswith(b"the end"), len(text)
+        print("a relay truncates its file for as long as it runs")
+
+        # However the messages arrive, the last one explains the failure.
+        program(tools / "noisy", "for i in $(seq 1 4000); do echo \"warning $i\" >&2; done\n"
+                                 "echo the real error >&2\n")
+        show()
+        # The consumer stays: one that hangs up is told of nothing.
+        watch = Watch(opted, "open", token, "noisy.desktop")
+        assert watch.line(timeout=40) is None
+        status, error = watch.finish()
+        assert status == 1 and error.endswith("Last message: the real error\n"), (status, error)
+        print("the last of many short lines explains a launch")
+
+        # gio's own message may arrive after it has exited.
+        program(tools / "gio", "(sleep 0.4; echo gio said why >&2) &\nexit 1\n")
+        failed = desktop("open", token, "noisy.desktop")
+        assert failed.returncode == 1 and failed.stderr.endswith(b"Last message: gio said why\n"), failed
+        (tools / "gio").unlink()
+        print("a late message from a failed gio launch is waited for")
+
         # A login with a display but no Hyprland variables gives X11 launches
         # what it gave them before.
         program(tools / "records", f"env > {home}/env.$$\nmv {home}/env.$$ {home}/launched.$$\nexec sleep 600\n")

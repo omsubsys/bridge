@@ -7,6 +7,7 @@ Every check launches its applications through the agent, as a consumer does,
 drives them over the bridge protocol and judges by what the applications saw.
 """
 
+import glob
 import json
 import os
 import re
@@ -28,7 +29,8 @@ DATA = os.environ["XDG_DATA_HOME"]
 
 HELLO, WINDOW, DESTROY, FRAME, INPUT, PAUSE, RESUME, RESIZE = 1, 2, 3, 4, 5, 6, 7, 9
 CONTROL = 1 | 2 | 4 | 8
-BLUE = (0x33, 0x66, 0x99)
+NATIVE_CONTROL = 1 | 2 | 4  # the Wayland agent has no clipboard
+BLUE, BROWN = (0x33, 0x66, 0x99), (0x99, 0x66, 0x33)
 SHIFT, CONTROL_L, RETURN = 0xFFE1, 0xFFE3, 0xFF0D
 
 CHECKS, MATRIX = [], []
@@ -168,28 +170,57 @@ ENTRIES = {
         "XtermMouse", "xterm -class XtermMouse -title xterm-mouse -geometry 40x12 -fa Monospace -fs 11"
         f" -bg rgb:33/66/99 -fg white -b 2 -bw 0 -e python3 {HERE}/term.py /tmp/mouse.log mouse"),
     "gtktest.desktop": ("gtktest", f"/usr/bin/python3 {HERE}/gtkapp.py /tmp/gtk.log"),
+    # Native Wayland terminals, as Omarchy's Herdr and Agent entries are.
+    "native-one.desktop": ("org.omarchy.one", "xdg-terminal-exec org.omarchy.one"),
+    "native-new.desktop": ("org.omarchy.new", "xdg-terminal-exec org.omarchy.new", "X-Omarchy-Dock-Click=new\n"),
+    "native-pick.desktop": ("org.omarchy.agent", "omarchy-agent --pick", "X-Omarchy-Dock-Click=new\n"),
+}
+TOOLS = "/tmp/tools"
+# Stand-ins for Omarchy's launchers, less uwsm-app and systemd, which this guest
+# does not run. The terminal is real. Its program logs what reaches it in a file
+# named after the terminal's process, and the first one open is blue, the next brown.
+PROGRAMS = {
+    "xdg-terminal-exec": (
+        "colour=336699; [ -z \"$(ls /tmp/native.*.log 2>/dev/null)\" ] || colour=996633\n"
+        "exec foot --app-id=\"$1\" -o colors-dark.background=$colour"
+        f" sh -c 'exec python3 {HERE}/term.py /tmp/native.$PPID.log mouse'\n"),
+    "omarchy-agent": "exec xdg-terminal-exec org.omarchy.agent\n",
+    "omarchy-default-agent": (
+        "case \"$1\" in\n\"\") cat /tmp/default-agent 2>/dev/null; true ;;\n"
+        "--help) echo 'Usage: omarchy-default-agent <claude|codex>'; exit 1 ;;\n"
+        "*) echo \"$1\" > /tmp/default-agent; exec omarchy-agent ;;\nesac\n"),
 }
 
 
 def install_entries():
     os.makedirs(f"{DATA}/applications", exist_ok=True)
-    for name, (wm_class, command) in ENTRIES.items():
+    for name, (wm_class, command, *more) in ENTRIES.items():
         with open(f"{DATA}/applications/{name}", "w") as entry:
             entry.write(f"[Desktop Entry]\nType=Application\nName={wm_class}\nExec={command}\nStartupWMClass={wm_class}\n")
+            entry.writelines(more)
+    os.makedirs(TOOLS, exist_ok=True)
+    for name, body in PROGRAMS.items():
+        with open(f"{TOOLS}/{name}", "w") as program:
+            program.write("#!/bin/sh\n" + body)
+        os.chmod(f"{TOOLS}/{name}", 0o755)
+    os.environ["PATH"] = f"{TOOLS}:{os.environ['PATH']}"
 
 
 class Stream:
     """A consumer of the selected-window transport."""
 
-    def __init__(self, args):
-        self.process = subprocess.Popen([AGENT, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    def __init__(self, args, control=CONTROL, env=None):
+        self.process = subprocess.Popen([AGENT, *args], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.kinds, self.titles, self.frame, self.generation, self.frames = [], [], None, None, 0
+        self.said, self.native = [], control == NATIVE_CONTROL
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
+        self.listener = threading.Thread(target=lambda: self.said.extend(self.process.stderr), daemon=True)
+        self.listener.start()
         until(lambda: self.generation or self.process.poll() is not None, "the agent's hello")
         assert self.generation, self.error()
-        assert self.offered == CONTROL, f"offered capabilities {self.offered}"
-        self.send(HELLO, struct.pack("<I", CONTROL), window=0)
+        assert self.offered == control, f"offered capabilities {self.offered}"
+        self.send(HELLO, struct.pack("<I", control), window=0)
         until(lambda: self.frame or self.process.poll() is not None, "a first frame")
         assert self.frame, self.error()
 
@@ -209,9 +240,11 @@ class Stream:
                 self.frames += 1
 
     def error(self):
-        if self.process.poll() is None:
-            return "(agent still running)"
-        return f"agent exit {self.process.returncode}: {self.process.stderr.read().decode(errors='replace').strip()}"
+        running = self.process.poll() is None
+        if not running:
+            self.listener.join(2)
+        said = b"".join(self.said).decode(errors="replace").strip()
+        return f"(agent still running) {said}" if running else f"agent exit {self.process.returncode}: {said}"
 
     def alive(self):
         time.sleep(0.2)  # time to fail in; surviving raises no event
@@ -316,6 +349,13 @@ class Desk:
 
     def close(self):
         for stream in self.streams:
+            # A virtual keyboard's keys outlive a killed client too, in every
+            # keyboard's state. The end of its input has the agent release them.
+            if stream.native and stream.process.poll() is None:
+                try:
+                    stream.eof()
+                except subprocess.TimeoutExpired:
+                    print("     a Wayland agent did not end with its input")
             if stream.process.poll() is None:
                 stream.process.kill()
                 stream.process.wait()
@@ -341,6 +381,9 @@ class Desk:
         for log in ("term", "mouse", "gtk", "foot", "cover"):
             if os.path.exists(f"/tmp/{log}.log"):
                 os.unlink(f"/tmp/{log}.log")
+        for left in [*glob.glob("/tmp/native.*.log"), "/tmp/default-agent"]:
+            if os.path.exists(left):
+                os.unlink(left)
         hyprctl("dispatch", "hl.dsp.focus({workspace = 1})")
 
 
@@ -393,6 +436,55 @@ class App:
         assert found, hints
         width, height = map(int, found.groups())
         return 2 + column * width + width // 2, 2 + row * height + height // 2
+
+
+def opted():
+    """The environment of a consumer that takes Wayland windows."""
+    return dict(os.environ, X11_BRIDGE_WAYLAND="1")
+
+
+class Terminal:
+    """A native terminal opened through the agent, and what reached it."""
+
+    def __init__(self, desk, entry, action="open", *args):
+        self.desk, self.entry, self.token, self.lines = desk, entry, secrets.token_hex(16), []
+        self.watcher = subprocess.Popen([AGENT, "--desktop", action, self.token, entry, *args], env=opted(), text=True,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        desk.processes.append(self.watcher)
+        threading.Thread(target=lambda: self.lines.extend(line.rstrip("\n") for line in self.watcher.stdout),
+                         daemon=True).start()
+        shown = lambda: [line for line in self.lines if line.startswith("wl:")]
+        until(lambda: shown() or self.watcher.poll() is not None, f"{entry} to open", 30)
+        assert shown(), f"{action} {entry} printed {self.lines}: {self.watcher.stderr.read()}"
+        self.name = shown()[0]
+        self.pid = self.client["pid"]
+        until(lambda: self.log(), "the terminal's program")
+        steady(lambda: [(c["at"], c["size"]) for c in clients()], "the layout to settle")
+
+    @property
+    def client(self):
+        """Found by the number the agent printed, in Hyprland's own list."""
+        found = [c for c in clients() if f"wl:{int(c['address'], 16) & 0xFFFFFFFF}" == self.name]
+        assert len(found) == 1, f"{len(found)} windows are {self.name}"
+        return found[0]
+
+    def attach(self):
+        stream = Stream(["--desktop", "attach-app", self.token, self.name, self.entry], NATIVE_CONTROL, opted())
+        self.desk.streams.append(stream)
+        return stream
+
+    def log(self):
+        try:
+            return open(f"/tmp/native.{self.pid}.log", "rb").read()
+        except FileNotFoundError:
+            return b""
+
+    def typed(self):
+        return re.sub(rb"\x1b\[<[\d;]+[Mm]", b"", self.log().split(b"\n", 1)[1])
+
+    def mouse(self):
+        """The buttons reported, 0 for the left one and 64 for the wheel turned up."""
+        return [int(b) for b in re.findall(rb"\x1b\[<(\d+);[\d;]+M", self.log())]
 
 
 def near(record, point, slack=1):
@@ -1425,6 +1517,153 @@ def modifiers_after_sigkill(desk):
             server_query(XKB + "x.XkbLockModifiers(d,0x100,255,0); x.XSync(d,0)")
     print(f"     {attempts} kills: a modifier left locked {len(left)} times {left[:5]}; a key left down {down} times")
     assert not left, left
+
+
+# Native Wayland windows, streamed by the real wayland-bridge-agent.
+
+
+def middle(stream):
+    return stream.frame[0] // 2, stream.frame[1] // 2
+
+
+def types_only_into(app, stream, other, text):
+    """Click in the window, type, and require that all of it, and only there,
+    arrives."""
+    before, beside = app.typed(), other.log()
+    clicks = len(app.mouse())
+    stream.click(*middle(stream))
+    until(lambda: active() == app.client["address"], f"the click to focus {app.name}; {stream.error()}")
+    stream.type(text + "\r")
+    want = before + text.encode() + b"\r"
+    try:
+        until(lambda: app.typed() == want, "the line", 5)
+    except AssertionError:
+        raise AssertionError(f"wanted {want!r}, got {app.typed()!r}; the focus is on {active()}, "
+                             f"not {app.client['address']}; {stream.error()}")
+    assert app.mouse()[clicks:] == [0], f"the click arrived as {app.mouse()[clicks:]}"
+    assert other.log() == beside, f"the other window received {other.log()[len(beside):]!r}"
+
+
+@check
+def two_native_terminals_each_get_their_own_input(desk):
+    first, second = Terminal(desk, "native-new.desktop"), Terminal(desk, "native-new.desktop")
+    assert first.lines == ["dock-new", first.name] and second.lines == ["dock-new", second.name], (first.lines, second.lines)
+    assert first.name != second.name and first.pid != second.pid, (first.name, second.name)
+    for app in (first, second):
+        assert not app.client["xwayland"] and app.client["class"] == "org.omarchy.new", app.client
+        assert f"X11_BRIDGE_LAUNCH_ID={app.token}".encode() in open(f"/proc/{app.pid}/environ", "rb").read().split(b"\0")
+    one, two = first.attach(), second.attach()
+    for app, stream, colour in ((first, one, BLUE), (second, two, BROWN)):
+        width, height = stream.frame[:2]
+        assert [width, height] == app.client["size"], (stream.frame[:2], app.client["size"])
+        assert stream.pixel(width - 5, height - 5) == colour, (app.name, stream.pixel(width - 5, height - 5))
+
+    types_only_into(first, one, second, "First_1")
+    types_only_into(second, two, first, "Second_2")
+    # Keys for a window without the focus go nowhere. The click that follows
+    # them on the same stream has arrived only once they have been dealt with.
+    one.type("zzz")
+    types_only_into(first, one, second, "again")
+
+    one.motion(*middle(one))
+    beside = second.log()
+    one.button(4, True)
+    one.button(4, False)
+    until(lambda: first.mouse()[-1:] == [64], f"the wheel; {one.error()}", 4)
+    assert second.log() == beside, second.log()
+
+    # Both sized, they overlap where the layout kept them apart.
+    for app, stream, size in ((first, one, (640, 420)), (second, two, (700, 480))):
+        stream.send(RESIZE, struct.pack("<II", *size))
+        until(lambda: stream.frame[:2] == size and app.client["size"] == list(size), f"the size; {stream.error()}")
+    types_only_into(first, one, second, "sized")
+    types_only_into(second, two, first, "sized_2")
+
+    window_action("close", second.client)
+    assert two.process.wait(8) == 0, two.error()
+    two.thread.join(2)
+    assert two.kinds[-1] == DESTROY, two.kinds[-4:]
+    assert second.watcher.wait(12) == 0, second.watcher.stderr.read()
+    one.alive()
+    assert first.watcher.poll() is None, "the first launch ended with the second"
+
+
+@check
+def a_native_window_is_refused_to_another_launch(desk):
+    first, second = Terminal(desk, "native-new.desktop"), Terminal(desk, "native-new.desktop")
+    refused = subprocess.run([AGENT, "--desktop", "attach-app", first.token, second.name, first.entry], env=opted(),
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+    assert refused.returncode == 1 and "no longer belongs" in refused.stderr and not refused.stdout, refused
+
+
+@check
+def opening_a_running_native_application_shows_its_window(desk):
+    first, other = Terminal(desk, "native-one.desktop"), Terminal(desk, "native-new.desktop")
+    again = Terminal(desk, "native-one.desktop")
+    assert again.lines == [first.name] and len(clients()) == 2, (again.lines, first.name, len(clients()))
+    types_only_into(again, again.attach(), other, "Reused")
+
+
+@check
+def a_chosen_agent_opens_and_takes_input(desk):
+    asked = subprocess.run([AGENT, "--desktop", "open", secrets.token_hex(16), "native-pick.desktop"], env=opted(),
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    assert asked.stdout == "dock-new\nchoose\nagent\tclaude\nagent\tcodex\n" and not clients(), asked
+    other = Terminal(desk, "native-new.desktop")
+    app = Terminal(desk, "native-pick.desktop", "open-agent", "codex")
+    assert open("/tmp/default-agent").read() == "codex\n"
+    types_only_into(app, app.attach(), other, "Chosen")
+    # Now that there is a default, opening the entry asks nothing.
+    assert Terminal(desk, "native-pick.desktop").lines[0] == "dock-new"
+
+
+@check
+def a_native_window_loses_no_key(desk):
+    other, app = Terminal(desk, "native-new.desktop"), Terminal(desk, "native-new.desktop")
+    stream = app.attach()
+    for line in range(40):
+        types_only_into(app, stream, other, f"Line_{line}")
+
+
+@check
+def a_native_stream_leaves_no_key_held(desk):
+    """However the consumer ends it, the next stream's press of the same key
+    arrives. Hyprland swallows one of a key it still counts as held."""
+    other, app = Terminal(desk, "native-new.desktop"), Terminal(desk, "native-new.desktop")
+
+    def holding():
+        stream = app.attach()
+        stream.click(*middle(stream))
+        until(lambda: active() == app.client["address"], "the click to focus")
+        before = app.typed()
+        stream.key(RETURN, True)
+        until(lambda: len(app.typed()) > len(before), f"the held key; {stream.error()}")
+        return stream
+
+    for ending in ("eof", "eof", "term", "hangup"):
+        stream = holding()
+        if ending == "eof":
+            stream.eof()
+        else:
+            stream.process.send_signal(signal.SIGTERM if ending == "term" else signal.SIGHUP)
+            stream.process.wait(8)
+        steady(app.typed, f"the repeats to stop after {ending}")
+        types_only_into(app, app.attach(), other, "after")
+
+    # Nothing can release it for an agent that is killed. Not a check of ours,
+    # but it explains what a check that kills one does to those after it.
+    stream = holding()
+    stream.process.kill()
+    stream.process.wait()
+    before = app.typed()
+    time.sleep(2)
+    print(f"     with its agent killed, a held key repeated {len(app.typed()) - len(before)} times in 2 s")
+    # Its next press is swallowed, and the release after that ends it.
+    stream = app.attach()
+    stream.click(*middle(stream))
+    stream.tap(RETURN)
+    steady(app.typed, "the repeats to stop", 1)
+    types_only_into(app, stream, other, "again")
 
 
 # The compositor.
