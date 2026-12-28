@@ -34,6 +34,13 @@ TESTS = []
 MARKERS = itertools.count(200)
 
 
+def alone(function):
+    """Run after the others, by itself: it times the agent, and the stand-ins of
+    tests beside it take the same interpreter lock."""
+    function.alone = True
+    return function
+
+
 def test(function):
     TESTS.append(function)
     return function
@@ -333,7 +340,7 @@ def lua_configured_hyprland_gets_lua_dispatchers(fixture):
         "focuswindow address:0x12345678",
         "hl.dsp.focus({window = 'address:0x12345678'})",
         "hl.dsp.cursor.move({x = 105, y = 206})",
-        "hl.dsp.window.float({window = 'address:0x12345678', action = 'set'})",
+        "hl.dsp.window.float({window = 'address:0x12345678', action = 'on'})",
         "hl.dsp.window.tag({window = 'address:0x12345678', tag = '+wayland-bridge-floated'})",
         "hl.dsp.window.resize({x = 120, y = 80, relative = false, window = 'address:0x12345678'})",
     ]
@@ -1041,6 +1048,7 @@ def queued_wheel_steps_share_a_look(fixture):
     assert len(fixture.hypr.log) - start <= 8, len(fixture.hypr.log) - start
 
 
+@alone
 @test
 def a_long_scroll_leaves_frames_and_keys_flowing(fixture):
     stream = focused(fixture)
@@ -1054,6 +1062,7 @@ def a_long_scroll_leaves_frames_and_keys_flowing(fixture):
     time.sleep(1)
     idle = (captured() - captures) / (time.monotonic() - started)
     captures, started = captured(), time.monotonic()
+    asked = len(fixture.hypr.log)
     for i in range(150):
         # The position is repeated with every other step, as some consumers do.
         if i % 2:
@@ -1068,6 +1077,19 @@ def a_long_scroll_leaves_frames_and_keys_flowing(fixture):
     # Frames that wait for the scrolling to stop come to almost none.
     frames = (captured() - captures) / (sent - started)
     assert frames > 0.3 * idle, (frames, idle)
+    # The frame rate depends on the machine. What scrolling costs Hyprland does
+    # not: each motion acted on asks where the window is and who has the focus,
+    # then warps, and each run of wheel steps looks once.
+    asked = fixture.hypr.log[asked:]
+    warps = sum(r.startswith("dispatch movecursor ") for r in asked)
+    scenes = sum(r.startswith("[[BATCH]]") for r in asked)
+    where = asked.count("j/clients")
+    focus = asked.count("j/activewindow")
+    assert 0 < warps <= 75, warps
+    assert where <= warps, (where, warps)
+    assert focus <= warps + 4, (focus, warps)
+    assert scenes <= 2 * warps + 4, (scenes, warps)
+    assert len(asked) == warps + scenes + where + focus, sorted(set(asked))
 
 
 @test
@@ -1569,9 +1591,10 @@ def a_press_raises_a_sized_window_over_bridge_windows_only(fixture):
 
 
 BRING_UP = [
-    FLOAT[0], "resizewindowpixel exact 96 64,address:0x12345678", "movewindowpixel exact 100 200,address:0x12345678",
-    FLOAT[1], RAISE,
+    *FLOAT, "resizewindowpixel exact 96 64,address:0x12345678", "movewindowpixel exact 100 200,address:0x12345678",
+    RAISE,
 ]
+TILE = ["settiled address:0x12345678", f"tagwindow -{FLOATED} address:0x12345678"]
 
 
 def covered_tiled(fixture, above=None, own=None):
@@ -1638,12 +1661,15 @@ def a_window_that_cannot_be_brought_up_as_it_was_gets_no_press(fixture):
     stream = fixture.stream()
     stream.eof()
     assert stream.wait() == (0, "")
-    for refused, moved in ((("alterzorder",), False), (("setfloating",), False), ((), True)):
+    cases = [(("alterzorder",), False), (("setfloating",), False), (("tagwindow +",), False),
+             (("resizewindowpixel",), False), (("movewindowpixel",), False), ((), True)]
+    for refused, moved in cases:
         with Fixture(fixture.agent) as other:
             other.hypr.refused = refused
             stream = covered_tiled(other)
             if moved:
-                other.hypr.after["dispatch tagwindow"] = lambda: other.hypr.clients[0].update(at=[140, 200])
+                other.hypr.after["dispatch alterzorder"] = lambda: [
+                    c.update(at=[140, 200]) for c in other.hypr.clients if c["address"] == ADDRESS]
             click(stream)
             stream.key(0x61, True)
             until(lambda: other.hypr.dispatches(), "the press")
@@ -1651,6 +1677,10 @@ def a_window_that_cannot_be_brought_up_as_it_was_gets_no_press(fixture):
             status, errors = stream.wait()
             assert status == 0 and "dropped a button press" in errors, (refused, moved, errors)
             assert not other.wayland.buttons(), (refused, moved)
+            # Tiled again and no longer marked, not left floating over the rest.
+            assert other.hypr.dispatches()[-2:] == TILE, (refused, moved, other.hypr.dispatches())
+            own = other.hypr.clients[0] if other.hypr.clients[0]["address"] == ADDRESS else other.hypr.clients[-1]
+            assert not own["floating"] and FLOATED not in own.get("tags", []), (refused, moved, own)
 
 
 @test
@@ -1771,8 +1801,12 @@ def main():
     watchdog = threading.Timer(LIMIT, give_up)
     watchdog.daemon = True
     watchdog.start()
+    together = [t for t in chosen if not getattr(t, "alone", False)]
+    by_itself = [t for t in chosen if getattr(t, "alone", False)]
     with ThreadPoolExecutor(3) as pool:
-        for name, error, seconds in pool.map(lambda t: run_one(agent, t), chosen):
+        results = itertools.chain(pool.map(lambda t: run_one(agent, t), together),
+                                  (run_one(agent, t) for t in by_itself))
+        for name, error, seconds in results:
             print(f"{'FAIL' if error else 'ok  '} {name} ({seconds:.1f}s)", flush=True)
             if error:
                 failures += 1

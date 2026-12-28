@@ -828,6 +828,21 @@ def a_click_brings_up_a_tiled_window_under_a_sized_one(windows):
 
 
 @check
+def a_window_can_be_put_back_in_the_tiling(windows):
+    """The dispatchers that undo a bring-up which failed part way."""
+    window, _ = windows.viewer("/tmp/back.log")
+    target = f"window = 'address:{window['address']}'"
+    state = lambda: (find(window["address"])["floating"], "wayland-bridge-floated" in find(window["address"])["tags"])
+    dispatch(f"hl.dsp.window.float({{{target}, action = 'on'}})")
+    dispatch(f"hl.dsp.window.tag({{{target}, tag = '+wayland-bridge-floated'}})")
+    until(lambda: state() == (True, True), "floated and tagged")
+    for _ in range(2):  # and doing it again changes nothing
+        dispatch(f"hl.dsp.window.float({{{target}, action = 'off'}})")
+        dispatch(f"hl.dsp.window.tag({{{target}, tag = '-wayland-bridge-floated'}})")
+        until(lambda: state() == (False, False), "tiled and untagged")
+
+
+@check
 def never_raises_over_a_window_the_bridge_did_not_float(windows):
     window, log = windows.viewer("/tmp/under.log")
     other, other_log = windows.viewer("/tmp/over.log")

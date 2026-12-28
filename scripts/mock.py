@@ -440,6 +440,15 @@ class Hyprland:
                 for c in self.clients:
                     if c["address"] == target:
                         c.setdefault("tags", []).append(tag)
+            elif command.startswith("tagwindow -"):
+                tag, target = command[len("tagwindow -"):].split(" address:")
+                for c in self.clients:
+                    if c["address"] == target and tag in c.get("tags", []):
+                        c["tags"].remove(tag)
+            elif command.startswith("settiled address:"):
+                target = command.split(":", 1)[1]
+                for c in self.clients:
+                    c["floating"] = c["floating"] and c["address"] != target
             elif command.startswith("setfloating address:") and self.resizes:
                 target = command.split(":", 1)[1]
                 for c in self.clients:
@@ -468,7 +477,9 @@ def from_lua(command):
          r"movewindowpixel exact \1 \2,address:\3"),
         (r"hl\.dsp\.window\.alter_zorder\(\{window = 'address:(\w+)', mode = 'top'\}\)", r"alterzorder top,address:\1"),
         (r"hl\.dsp\.window\.tag\(\{window = 'address:(\w+)', tag = '\+([\w-]+)'\}\)", r"tagwindow +\2 address:\1"),
-        (r"hl\.dsp\.window\.float\(\{window = 'address:(\w+)', action = 'set'\}\)", r"setfloating address:\1"),
+        (r"hl\.dsp\.window\.tag\(\{window = 'address:(\w+)', tag = '-([\w-]+)'\}\)", r"tagwindow -\2 address:\1"),
+        (r"hl\.dsp\.window\.float\(\{window = 'address:(\w+)', action = 'off'\}\)", r"settiled address:\1"),
+        (r"hl\.dsp\.window\.float\(\{window = 'address:(\w+)', action = 'on'\}\)", r"setfloating address:\1"),
     ):
         if match := re.fullmatch(pattern_, command):
             return match.expand(plain)
