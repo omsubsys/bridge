@@ -17,6 +17,40 @@ const WNOHANG: i32 = 1
 const WEXITED: i32 = 4
 /// Marks every process started by one launch, so its windows can be recognised.
 const MARKER: str = "X11_BRIDGE_LAUNCH_ID"
+/// Set to `1` by a client that understands `wl:` windows and agent choices.
+/// Without it, nothing here differs from before they existed.
+const WAYLAND: str = "X11_BRIDGE_WAYLAND"
+const AGENT_NS: u64 = 5_000_000_000
+
+/// What a client that asked for Wayland windows needs beside the X server.
+priv struct Native {
+    /// Wayland windows are wanted and Hyprland can be asked about them.
+    active: bool
+    compositor: native.Compositor
+    /// Windows of a running application that this open shows, and their owners.
+    reused: Vec<(u32, u32)>
+    /// Windows open before the launch, when Hyprland told.
+    before: Option<Vec<u32>>
+    /// The launched entry's window class, if it names one.
+    class: Option<str>
+    log: Option<launcher.Log>
+}
+
+priv fn wayland_wanted() -> bool needs { std.sys.Env } {
+    std.sys.Env.var(WAYLAND) == .Some("1")
+}
+
+priv fn native_session() -> Native needs { std.sys.Env, std.sys.Fs } {
+    let compositor = if wayland_wanted() { native.connect() } else { native.absent() }
+    Native {
+        active: compositor.present()
+        compositor: compositor
+        reused: Vec.new<(u32, u32)>()
+        before: .None
+        class: .None
+        log: .None
+    }
+}
 
 /// Print the installed applications as `ID<TAB>name` lines.
 priv fn list() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
@@ -53,24 +87,62 @@ priv fn import_session(mut env: Vec<str>, output: std.bytes.Bytes) -> bool {
     found
 }
 
+/// The user's systemd manager's environment, as `env -0` output.
+priv fn manager_environment(env: Vec<str>) -> Option<std.bytes.Bytes> needs { std.sys.Process } {
+    let query: Vec<str> = ["systemd-run", "--user", "--quiet", "--pipe", "--wait", "/usr/bin/env", "-0"]
+    spawn.capture(query, env, SESSION_NS) catch { std.sys.IoError { .. } => .None }
+}
+
+/// Add what Wayland windows need and this login lacks, leaving what it has.
+/// False when there is nothing to add.
+priv fn import_compositor(mut env: Vec<str>, output: std.bytes.Bytes) -> bool {
+    let session = Vec.new<str>()
+    let _ = import_session(mut session, output)
+    if launcher.value(session, "HYPRLAND_INSTANCE_SIGNATURE").is_empty() { return false }
+    let names: Vec<str> = ["HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"]
+    for name in names {
+        let value = launcher.value(session, name)
+        if launcher.value(env, name).is_empty() && !value.is_empty() {
+            spawn.set(mut env, name, value)
+        }
+    }
+    true
+}
+
 /// SSH logins often lack the graphical session's environment. Take the desktop
 /// variables from the user's systemd manager and start again with them.
 priv fn enter_session() needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.os.Libc } fails { stream.Stopped } {
-    if !(std.sys.Env.var("DISPLAY") ?? "").is_empty() { return }
+    let display = !(std.sys.Env.var("DISPLAY") ?? "").is_empty()
+    let compositor = wayland_wanted() && (std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "").is_empty()
+    if display && !compositor { return }
     let env = spawn.environment()
-    let query: Vec<str> = ["systemd-run", "--user", "--quiet", "--pipe", "--wait", "/usr/bin/env", "-0"]
     let began = std.sys.Clock.now()
-    let output = spawn.capture(query, env, SESSION_NS) catch { std.sys.IoError { .. } => .None }
-    if output.is_none() && std.sys.Clock.now() >= began + SESSION_NS {
-        fail stream.Stopped { reason: "systemd-run did not answer within 10 seconds, so the desktop session's environment is unknown." }
-    }
-    let ready = if output is .Some(text) { import_session(mut env, text) } else { false }
-    if !ready {
-        fail stream.Stopped { reason: "No authenticated desktop DISPLAY. Import DISPLAY and XAUTHORITY into the graphical user's systemd environment, or configure the agent's login environment." }
+    let output = manager_environment(env)
+    if display {
+        // X11 works without the answer, so its absence is not a failure.
+        let .Some(text) = output else { return }
+        if !import_compositor(mut env, text) { return }
+    } else {
+        if output.is_none() && std.sys.Clock.now() >= began + SESSION_NS {
+            fail stream.Stopped { reason: "systemd-run did not answer within 10 seconds, so the desktop session's environment is unknown." }
+        }
+        let ready = if output is .Some(text) { import_session(mut env, text) } else { false }
+        if !ready {
+            fail stream.Stopped { reason: "No authenticated desktop DISPLAY. Import DISPLAY and XAUTHORITY into the graphical user's systemd environment, or configure the agent's login environment." }
+        }
     }
     spawn.restart(env) catch {
         std.os.Errno { .. } | std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot restart in the desktop session" }
     }
+}
+
+/// The environment a terminal is started in, marked as this launch's.
+priv fn terminal_environment(token: str) -> Vec<str> needs { std.sys.Env, std.sys.Process } {
+    let env = spawn.environment()
+    if manager_environment(env) is .Some(manager) { launcher.desktop_environment(mut env, manager) }
+    env.retain { entry => !entry.starts_with("$WAYLAND=") }
+    spawn.set(mut env, MARKER, token)
+    env
 }
 
 priv fn find_app(id: str) -> entries.App needs { std.sys.Env, std.sys.Fs } fails { stream.Stopped } {
@@ -80,10 +152,43 @@ priv fn find_app(id: str) -> entries.App needs { std.sys.Env, std.sys.Fs } fails
     fail stream.Stopped { reason: "Desktop entry is no longer available. Refresh the launcher." }
 }
 
+/// `reason`, followed by the last thing the launch wrote, if anything.
+priv fn explained(reason: str, log: Option<launcher.Log>) -> str needs { std.os.Libc } {
+    let .Some(kept) = log else { return reason.clone() }
+    let line = kept.last_line()
+    if line.is_empty() { return reason.clone() }
+    "$reason Last message: $line"
+}
+
+/// Start a terminal entry. It keeps the desktop's own toolkit settings, since a
+/// terminal is a Wayland window, and what it writes to standard error is kept to
+/// explain a missing window.
+priv fn start_terminal(app: entries.App, token: str, mut wayland: Native) needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc } fails { stream.Stopped } {
+    let env = terminal_environment(token)
+    let argv: Vec<str> = ["gio", "launch", app.path.clone()]
+    wayland.log = launcher.Log.create(token)
+    let launch = if wayland.log is .Some(log) {
+        let ran = spawn.run_logged(argv, env, LAUNCH_NS, log.path) catch {
+            std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start gio" }
+        }
+        log.unlink()
+        ran
+    } else {
+        spawn.run(argv, env, LAUNCH_NS) catch {
+            std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start gio" }
+        }
+    }
+    let .Some(started) = launch else {
+        fail stream.Stopped { reason: "gio launch did not finish within 30 seconds and was stopped. The application may still be starting." }
+    }
+    if !started { fail stream.Stopped { reason: explained("GIO could not launch the desktop entry.", wayland.log) } }
+}
+
 /// Start an application so that it opens X11 windows this launch can recognise.
 /// Returns the process left running, if any, which this one has to reap.
 priv fn start_app(app: entries.App, owner: persistent.Owner, token: str) -> Option<u32> needs { std.sys.Env, std.sys.Process, std.sys.ProcSys } fails { stream.Stopped } {
     let env = spawn.environment()
+    env.retain { entry => !entry.starts_with("$WAYLAND=") }
     spawn.set(mut env, MARKER, token)
     if owner.browser() is .Some(argv) {
         let pid = spawn.detach(argv, env) catch {
@@ -232,6 +337,47 @@ priv fn announce(window: u32) needs { std.sys.Stdio } fails { std.sys.IoError } 
     std.sys.Stdio.write_out("$window\n")?
 }
 
+priv fn announce_native(window: u32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("wl:$window\n")?
+}
+
+/// Whether opening the entry may show a window that is already open. The one
+/// place that decides what a second open of a running application does: an
+/// `X-Omarchy-Dock-Click=new` entry starts another, as from Omarchy's launcher.
+priv fn reusable(app: entries.App) -> bool {
+    !app.dock_click_new
+}
+
+/// Whether a Wayland window of this class, run by `running`, is `app`'s. A wrong
+/// yes would send typing to another application, so the class must be exactly
+/// the entry's. Omarchy's own classes name one application each; others also
+/// need the installed program.
+priv fn native_matches(app: entries.App, program: Option<str>, class: str, running: Option<str>) -> bool {
+    let .Some(wanted) = app.startup_wm_class else { return false }
+    if wanted.is_empty() || wanted != class { return false }
+    if class.starts_with("org.omarchy.") { return true }
+    let .Some(installed) = program else { return false }
+    let .Some(actual) = running else { return false }
+    program_matches(app.id, installed, actual)
+}
+
+priv fn belongs(app: entries.App, window: native.Window) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let running: Option<str> = try { Option.Some(std.sys.Fs.read_link("/proc/${window.pid}/exe")?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    native_matches(app, installed_program(app), window.class, running)
+}
+
+/// A window of the entry's class opened since the launch without its mark.
+priv fn opened_elsewhere(wayland: Native, latest: Vec<native.Window>, token: str) -> bool needs { std.sys.Fs } {
+    let .Some(before) = wayland.before else { return false }
+    let .Some(class) = wayland.class else { return false }
+    for window in latest {
+        if window.class == class && !before.contains(window.id) && !has_marker(window.pid, token) { return true }
+    }
+    false
+}
+
 /// Wait up to one poll interval. True once the consumer writes or hangs up.
 priv fn consumer_left() -> bool needs { std.os.Libc } {
     let fds = std.os.poll_batch(0, 1)
@@ -243,7 +389,7 @@ priv fn consumer_left() -> bool needs { std.os.Libc } {
 
 /// Print each new window of this launch until all are gone or the consumer
 /// leaves. `initial` holds windows of an application that was already running.
-priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner: Option<persistent.Owner>, launched: Option<u32>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
+priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner: Option<persistent.Owner>, launched: Option<u32>, mut wayland: Native) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
     let owners = Vec.new<u32>()
     for window in initial {
         if x11.owner_pid(mut d, res, window)? is .Some(pid) { owners.push(pid) }
@@ -261,6 +407,8 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
         }
     }
     let appeared = known.len() > 0
+    let shown = Vec.new<u32>()
+    let latest = Vec.new<native.Window>()
     let empty_since = std.sys.Clock.now()
     loop {
         if launched is .Some(pid) { reap(pid) }
@@ -280,26 +428,143 @@ priv fn watch(mut d: x11.Display, res: u8, token: str, initial: Vec<u32>, owner:
             if !known.contains(window) { announce(window)? }
         }
         known = move current
+        // After the X11 windows, so a slow hyprctl never holds those back. When
+        // it does not answer, what was shown before still counts.
+        if wayland.active {
+            if wayland.compositor.windows() is .Some(windows) {
+                let present = Vec.new<u32>()
+                for window in windows {
+                    let ours = wayland.reused.contains((window.id, window.pid)) || has_marker(window.pid, token)
+                    if !ours || present.contains(window.id) { continue }
+                    if !shown.contains(window.id) {
+                        if window.hidden { continue }
+                        announce_native(window.id)?
+                    }
+                    present.push(window.id)
+                }
+                shown = move present
+                latest.clear()
+                for window in windows { latest.push(window.clone()) }
+            }
+        }
         let now = std.sys.Clock.now()
-        if known.len() > 0 {
+        if known.len() > 0 || shown.len() > 0 {
             appeared = true
             empty_since = now
         } else if appeared && now >= empty_since + LAST_WINDOW_NS {
             return
         } else if !appeared && now >= empty_since + FIRST_WINDOW_NS {
+            if wayland.active {
+                let reason = if opened_elsewhere(wayland, latest, token) {
+                    "The application opened through a process that was already running, so its window cannot be identified."
+                } else {
+                    "No window appeared for this launch."
+                }
+                fail stream.Stopped { reason: explained(reason, wayland.log) }
+            }
             fail stream.Stopped { reason: "No launch-owned X11 window appeared. Native Wayland, sandboxed and existing single-instance processes may not expose an attachable window." }
         }
         if consumer_left() { return }
     }
 }
 
+/// The program that reads and sets Omarchy's default agent, and the agents it
+/// names.
+priv fn omarchy_agents(env: Vec<str>) -> Option<(str, Vec<str>)> needs { std.sys.Fs, std.sys.Process } {
+    let program = native.program("omarchy-default-agent", launcher.value(env, "PATH"))?
+    let argv: Vec<str> = [program.clone(), "--help"]
+    let help = spawn.finish(argv, env, AGENT_NS) catch { std.sys.IoError { .. } => return .None }
+    .Some((program, launcher.parse_agents(std.text.from_utf8_lossy(help.output.view_of()))))
+}
+
+/// When the Agent entry would only open Omarchy's picker on this machine's
+/// screen, print `choose` and one line for each agent instead.
+priv fn offer_agents(token: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { stream.Stopped, std.sys.IoError } {
+    let env = terminal_environment(token)
+    let .Some(program) = native.program("omarchy-default-agent", launcher.value(env, "PATH")) else { return false }
+    let argv: Vec<str> = [program]
+    let current = spawn.finish(argv, env, AGENT_NS) catch { std.sys.IoError { .. } => return false }
+    if !current.succeeded || !std.text.trim(std.text.from_utf8_lossy(current.output.view_of())).is_empty() { return false }
+    let .Some(found) = omarchy_agents(env) else { return false }
+    let agents = found.1
+    if agents.len() == 0 {
+        fail stream.Stopped { reason: "No default agent is set on this machine. Run omarchy-default-agent there." }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("choose\n")
+    for agent in agents {
+        out.push_str("agent\t")
+        out.push_str(agent)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+    true
+}
+
+/// Make `agent` Omarchy's default, which also opens it, and watch for its window.
+priv fn open_agent(mut d: x11.Display, res: u8, token: str, id: str, agent: str) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
+    let app = find_app(id)?
+    if !launcher.picks_agent(app) { fail stream.Stopped { reason: "Desktop entry does not offer a choice of agent." } }
+    let env = terminal_environment(token)
+    let .Some(found) = omarchy_agents(env) else {
+        fail stream.Stopped { reason: "Omarchy's list of agents could not be read." }
+    }
+    if !found.1.contains(agent) { fail stream.Stopped { reason: "Omarchy does not offer that agent." } }
+    let wayland = native_session()
+    let argv: Vec<str> = [found.0.clone(), agent.clone()]
+    if wayland.active {
+        wayland.class = app.startup_wm_class.clone()
+        if wayland.compositor.windows() is .Some(windows) { wayland.before = .Some(ids(windows)) }
+        wayland.log = launcher.Log.create(token)
+    }
+    let pid: u32 = 0
+    if wayland.log is .Some(log) {
+        pid = spawn.detach_logged(argv, env, log.path) catch {
+            std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start omarchy-default-agent" }
+        }
+        log.unlink()
+    } else {
+        pid = spawn.detach(argv, env) catch {
+            std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot start omarchy-default-agent" }
+        }
+    }
+    watch(mut d, res, token, Vec.new<u32>(), .None, .Some(pid), mut wayland)?
+}
+
+priv fn ids(windows: Vec<native.Window>) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for window in windows { out.push(window.id) }
+    out
+}
+
 priv fn open_app(mut d: x11.Display, res: u8, token: str, id: str, reuse: bool) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, stream.Stopped, std.sys.IoError } {
     let app = find_app(id)?
+    if wayland_wanted() && launcher.picks_agent(app) && native.connect().present() && offer_agents(token)? { return }
     let owner = persistent.of(app)?
-    let existing = if reuse { existing_windows(mut d, res, app, owner)? } else { Vec.new<u32>() }
+    // Clients that did not ask for Wayland windows keep the X11 reuse they had.
+    let again = reuse && (reusable(app) || !wayland_wanted())
+    let existing = if again { existing_windows(mut d, res, app, owner)? } else { Vec.new<u32>() }
     let launched: Option<u32> = .None
+    let wayland = native_session()
     if existing.is_empty() {
-        launched = start_app(app, owner, token)?
+        if wayland.active {
+            wayland.class = app.startup_wm_class.clone()
+            if wayland.compositor.windows() is .Some(windows) {
+                wayland.before = .Some(ids(windows))
+                if again && !owner.special() {
+                    for window in windows {
+                        if !window.hidden && belongs(app, window) { wayland.reused.push((window.id, window.pid)) }
+                    }
+                }
+            }
+        }
+        if wayland.reused.is_empty() {
+            if wayland.active && !owner.special() && launcher.opens_terminal(app) {
+                start_terminal(app, token, mut wayland)?
+            } else {
+                launched = start_app(app, owner, token)?
+            }
+        }
     } else if owner.special() {
         // Every window of the profile or image belongs to the application, so
         // the watch announces them all.
@@ -307,7 +572,35 @@ priv fn open_app(mut d: x11.Display, res: u8, token: str, id: str, reuse: bool) 
     } else {
         announce(existing[existing.len() - 1])?
     }
-    watch(mut d, res, token, existing, .Some(owner), launched)?
+    watch(mut d, res, token, existing, .Some(owner), launched, mut wayland)?
+}
+
+/// Stream a Wayland window after checking that it belongs to this launch, or to
+/// the running application `id`.
+priv fn attach_native(token: str, window: u32, id: Option<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { stream.Stopped } {
+    let app: Option<entries.App> = if id is .Some(name) { .Some(find_app(name)?) } else { .None }
+    let compositor = native.connect()
+    if !compositor.present() {
+        fail stream.Stopped { reason: "Wayland windows need a Hyprland session with hyprctl." }
+    }
+    let .Some(windows) = compositor.windows() else {
+        fail stream.Stopped { reason: "Hyprland did not list its windows." }
+    }
+    let found = Vec.new<native.Window>()
+    for listed in windows {
+        if listed.id == window { found.push(listed.clone()) }
+    }
+    let owner: Option<u32> = .None
+    if found.len() == 1 {
+        let listed = found[0].clone()
+        let owned = has_marker(listed.pid, token)
+        if !owned && app is .Some(running) {
+            owned = reusable(running) && belongs(running, listed)
+        }
+        if owned { owner = .Some(listed.pid) }
+    }
+    let .Some(pid) = owner else { fail stream.Stopped { reason: "Window no longer belongs to this launch." } }
+    native.hand_off(window, pid)?
 }
 
 /// Stream a window after checking that it belongs to this launch, or to the
@@ -379,12 +672,19 @@ pub fn run(args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } 
     let token = args[1].clone()
     let extra = args.len() - 2
     let window: u32 = 0
+    let native_window = false
     if (action == "attach" && extra == 1) || (action == "attach-app" && extra == 2) {
-        let id = std.num.parse_u64(args[2]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        native_window = wayland_wanted() && args[2].starts_with("wl:")
+        let digits: str = if native_window { args[2][3..args[2].len()].clone() } else { args[2].clone() }
+        let id = std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
         if id == 0 || id > 0xffffffff { fail stream.Stopped { reason: "invalid window identity" } }
         window = id.to_u32()
-    } else if !(((action == "open" || action == "launch") && extra == 1) || (action == "watch" && extra == 0)) {
+    } else if !(((action == "open" || action == "launch") && extra == 1) || (action == "watch" && extra == 0) || (action == "open-agent" && extra == 2 && wayland_wanted())) {
         fail stream.Stopped { reason: "invalid desktop operation" }
+    }
+    if native_window {
+        attach_native(token, window, if extra == 2 { .Some(args[3].clone()) } else { .None })?
+        return
     }
     let .Some(d) = x11.open(std.sys.Env.var("DISPLAY") ?? "", false) else {
         fail stream.Stopped { reason: "cannot open the authenticated display" }
@@ -394,9 +694,12 @@ pub fn run(args: Vec<str>) needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } 
         x11.Unavailable { .. } => fail stream.Stopped { reason: "XRes 1.2 is required to identify the launched process" }
     }
     if action == "watch" {
-        watch(mut d, res, token, [], .None, .None)?
+        let wayland = native_session()
+        watch(mut d, res, token, [], .None, .None, mut wayland)?
     } else if window != 0 {
         attach(mut d, res, token, window, if extra == 2 { .Some(args[3].clone()) } else { .None })?
+    } else if action == "open-agent" {
+        open_agent(mut d, res, token, args[2], args[3])?
     } else {
         open_app(mut d, res, token, args[2], action == "open")?
     }
@@ -444,4 +747,34 @@ test "running programs match the installed one or its bin file" {
     assert !program_matches("chatgpt.desktop", wrapper, "/opt/chatgpt/other")
     assert file_stem("/usr/bin/xterm") == "xterm"
     assert file_stem("/opt/App.AppImage") == "App"
+}
+
+test "a running Wayland application is recognised only by its own class" {
+    let app = entries.App {
+        id: "herdr.desktop", name: "Herdr", path: "/h.desktop", exec: .None, command: .None,
+        startup_wm_class: .Some("org.omarchy.herdr"), dbus_activatable: false, dock_click_new: false
+    }
+    assert native_matches(app, .None, "org.omarchy.herdr", .None)
+    assert !native_matches(app, .None, "org.omarchy.Herdr", .None)
+    assert !native_matches(app, .None, "org.omarchy.herdr2", .None)
+    assert reusable(app)
+    app.dock_click_new = true
+    assert !reusable(app)
+    app.startup_wm_class = .Some("Files")
+    assert !native_matches(app, .Some("/usr/bin/files"), "Files", .None)
+    assert !native_matches(app, .Some("/usr/bin/files"), "Files", .Some("/usr/bin/other"))
+    assert native_matches(app, .Some("/usr/bin/files"), "Files", .Some("/usr/bin/files"))
+    app.startup_wm_class = .None
+    assert !native_matches(app, .None, "", .None)
+}
+
+test "only what Wayland windows need is added to a session with a display" {
+    let env: Vec<str> = ["DISPLAY=:7", "XDG_RUNTIME_DIR=/mine"]
+    let output = std.bytes.Bytes.new()
+    output.push_str("DISPLAY=:0\0HYPRLAND_INSTANCE_SIGNATURE=abc\0WAYLAND_DISPLAY=wayland-1\0XDG_RUNTIME_DIR=/run\0")
+    assert import_compositor(mut env, output)
+    assert env == ["DISPLAY=:7", "XDG_RUNTIME_DIR=/mine", "HYPRLAND_INSTANCE_SIGNATURE=abc", "WAYLAND_DISPLAY=wayland-1"]
+    let none = std.bytes.Bytes.new()
+    none.push_str("DISPLAY=:0\0")
+    assert !import_compositor(mut env, none)
 }

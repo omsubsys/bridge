@@ -2606,6 +2606,10 @@ class Watch:
         self.pending = b""
 
     def window(self, timeout=15):
+        line = self.line(timeout)
+        return None if line is None else int(line)
+
+    def line(self, timeout=15):
         deadline = time.monotonic() + timeout
         fd = self.process.stdout.fileno()
         while b"\n" not in self.pending:
@@ -2616,7 +2620,7 @@ class Watch:
                 return None
             self.pending += chunk
         line, self.pending = self.pending.split(b"\n", 1)
-        return int(line)
+        return line.decode()
 
     def finish(self, timeout=15):
         """Hang up and return the exit status and diagnostics."""
@@ -3633,6 +3637,184 @@ def check_launching(env, work):
     print("hung launch helpers are stopped, and what they started is not")
 
 
+def check_wayland(env, work):
+    """Wayland windows, agent choices and terminal launches, with stand-ins for
+    hyprctl, systemd-run, Omarchy and the streaming agent."""
+    home = Path(work, "wayland")
+    tools, data, runtime = home / "tools", home / "data", home / "runtime"
+    applications = data / "applications"
+    for folder in (tools, applications, runtime):
+        folder.mkdir(parents=True)
+
+    def program(path, body):
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+
+    listing = home / "clients.json"
+
+    def show(*windows):
+        fresh = home / "clients.new"
+        fresh.write_text(json.dumps([dict(
+            {"mapped": True, "hidden": False, "xwayland": False, "title": "t"}, **w) for w in windows]))
+        fresh.rename(listing)
+
+    manager = {"PATH": f"{tools}:/usr/bin:/bin", "FROM_MANAGER": "yes", "HOME": str(home),
+               "XDG_DATA_HOME": str(data), "XDG_DATA_DIRS": "/nowhere", "DISPLAY": DISPLAY,
+               "XAUTHORITY": env["XAUTHORITY"], "XDG_RUNTIME_DIR": str(runtime),
+               "HYPRLAND_INSTANCE_SIGNATURE": "fixture", "WAYLAND_DISPLAY": "wayland-9"}
+    (home / "manager.env").write_text("".join(f"{k}={v}\0" for k, v in manager.items()))
+    program(tools / "systemd-run", f"cat {home}/manager.env\n")
+    program(tools / "hyprctl", f"cat {listing}\n")
+    # A terminal launcher: records its environment and stays, unless told to fail.
+    program(tools / "omarchy-launch-tui",
+            f'[ -e {home}/broken ] && {{ printf "first\\n\\033[31mopencode is not installed\\033[0m\\n" >&2; exit 1; }}\n'
+            f"env > {home}/env.$$\nmv {home}/env.$$ {home}/launched.$$\nexec sleep 600\n")
+    program(tools / "omarchy-agent", f"exec {tools}/omarchy-launch-tui\n")
+    program(tools / "omarchy-default-agent",
+            f'case "$1" in\n'
+            f'"") cat {home}/default 2>/dev/null; true ;;\n'
+            f'--help) echo "Usage: omarchy-default-agent <claude|codex>"; exit 1 ;;\n'
+            f'*) echo "$1" > {home}/default; exec omarchy-agent ;;\nesac\n')
+
+    def entry(name, body):
+        (applications / name).write_text(f"[Desktop Entry]\nType=Application\nName={name}\n{body}")
+
+    entry("herdr.desktop", "Exec=omarchy-launch-tui\nStartupWMClass=org.omarchy.herdr\n")
+    entry("agent.desktop", "Exec=omarchy-agent --pick\nStartupWMClass=org.omarchy.agent\n"
+          "X-Omarchy-Dock-Click=new\n")
+
+    ssh = dict(env, XDG_DATA_HOME=str(data), XDG_DATA_DIRS="/nowhere", XDG_RUNTIME_DIR=str(runtime),
+               PATH=f"{tools}:{env['PATH']}", SSH_CONNECTION="a b c d", HYPRLAND_INSTANCE_SIGNATURE="fixture",
+               WAYLAND_DISPLAY="wayland-9")
+    opted = dict(ssh, X11_BRIDGE_WAYLAND="1")
+    token, other = "12" * 16, "34" * 16
+    processes = []
+
+    def launched():
+        """The next process the launcher started, with its environment."""
+        settle(lambda: list(home.glob("launched.*")), "nothing was launched")
+        path = next(iter(home.glob("launched.*")))
+        pid = int(path.suffix[1:])
+        variables = dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+        path.unlink()
+        processes.append(pid)
+        return pid, variables
+
+    def window(number, pid, kind):
+        return {"address": f"0x55aa{number:08x}", "pid": pid, "class": f"org.omarchy.{kind}"}
+
+    def desktop(*args, env=opted, command=BLOOD_AGENT):
+        return subprocess.run([command, "--desktop", *args], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=60)
+
+    # A copy of the agent with a stand-in for the Wayland one beside it.
+    installed = home / "installed"
+    installed.mkdir()
+    shutil.copy(BLOOD_AGENT, installed / "x11-bridge-agent")
+    agent = str(installed / "x11-bridge-agent")
+
+    try:
+        show()
+        watch = Watch(opted, "open", token, "herdr.desktop")
+        first, variables = launched()
+        assert variables["X11_BRIDGE_LAUNCH_ID"] == token and variables["FROM_MANAGER"] == "yes", variables
+        assert not {"GDK_BACKEND", "QT_QPA_PLATFORM", "SSH_CONNECTION", "X11_BRIDGE_WAYLAND"} & set(variables), variables
+        show(window(1, first, "herdr"), dict(window(2, first, "herdr"), xwayland=True))
+        assert watch.line() == "wl:1"
+        assert watch.line(timeout=1) is None, "announced twice"
+        show()
+        status, error = watch.finish()
+        assert status == 0, error
+        assert not list(runtime.iterdir()), "the launch log was left"
+        print("Wayland windows of a launch are reported")
+
+        show(window(1, first, "herdr"))
+        watch = Watch(opted, "watch", token)
+        assert watch.line() == "wl:1" and watch.finish()[0] == 0
+
+        missing = desktop("attach-app", token, "wl:1", "herdr.desktop", command=agent)
+        assert missing.returncode == 1 and b"Set up access" in missing.stderr, missing
+        program(installed / "wayland-bridge-agent", 'echo "$@"\n')
+        handed = desktop("attach-app", token, "wl:1", "herdr.desktop", command=agent)
+        assert handed.stdout.decode().split() == [
+            "--wayland-display", "wayland-9", "--instance", "fixture", "--window", "1",
+            "--pid", str(first), "--allow-input"], handed
+        for args in (["attach-app", other, "wl:2", "herdr.desktop"], ["attach-app", token, "wl:1", "agent.desktop", "x"],
+                     ["attach", other, "wl:1"], ["attach-app", token, "wl:x", "herdr.desktop"]):
+            assert desktop(*args, command=agent).returncode == 1, args
+        old = desktop("attach-app", token, "wl:1", "herdr.desktop", env=ssh, command=agent)
+        assert old.stderr == b"x11-bridge-agent: invalid window identity\n", old
+        old = desktop("open-agent", token, "agent.desktop", "claude", env=ssh)
+        assert old.stderr == b"x11-bridge-agent: invalid desktop operation\n", old
+        print("a Wayland window is handed to the Wayland agent")
+
+        # Another launch of a running application shows it and starts nothing.
+        watch = Watch(opted, "open", other, "herdr.desktop")
+        assert watch.line() == "wl:1"
+        assert desktop("attach-app", other, "wl:1", "herdr.desktop", command=agent).returncode == 0
+        assert not list(home.glob("launched.*")), "a second copy was launched"
+        assert watch.finish()[0] == 0
+        print("open reuses a running Wayland application")
+
+        # An entry whose Dock click opens another starts one instead.
+        (home / "default").write_text("claude\n")
+        show(window(3, first, "agent"))
+        watch = Watch(opted, "open", other, "agent.desktop")
+        second, variables = launched()
+        show(window(3, first, "agent"), window(4, second, "agent"))
+        assert watch.line() == "wl:4" and watch.line(timeout=1) is None
+        refused = desktop("attach-app", other, "wl:3", "agent.desktop", command=agent)
+        assert b"no longer belongs" in refused.stderr, refused
+        assert watch.finish()[0] == 0
+        print("an entry that opens another window is not reused")
+
+        (home / "default").unlink()
+        show()
+        offered = desktop("open", token, "agent.desktop")
+        assert (offered.returncode, offered.stdout) == (0, b"choose\nagent\tclaude\nagent\tcodex\n"), offered
+        for agent_id in ("gemini", "claude;true", "--help"):
+            refused = desktop("open-agent", token, "agent.desktop", agent_id)
+            assert refused.returncode == 1 and b"does not offer" in refused.stderr, refused
+        assert desktop("open-agent", token, "herdr.desktop", "claude").returncode == 1
+        assert not (home / "default").exists() and not list(home.glob("launched.*"))
+        watch = Watch(opted, "open-agent", token, "agent.desktop", "codex")
+        chosen, variables = launched()
+        assert variables["X11_BRIDGE_LAUNCH_ID"] == token
+        assert (home / "default").read_text() == "codex\n"
+        show(window(5, chosen, "agent"))
+        assert watch.line() == "wl:5"
+        assert watch.finish()[0] == 0
+        print("an agent is chosen when Omarchy has no default")
+
+        show()
+        (home / "broken").write_text("")
+        watch = Watch(opted, "open", token, "agent.desktop")
+        assert watch.line(timeout=30) is None
+        status, error = watch.finish()
+        assert (status, error) == (1, "x11-bridge-agent: No window appeared for this launch. "
+                                      "Last message: opencode is not installed\n"), error
+        assert not list(runtime.iterdir()), "the launch log was left"
+        (home / "broken").unlink()
+        print("a launch without a window says why")
+
+        # A hyprctl that hangs must not hold back X11 windows.
+        program(tools / "hyprctl", "exec sleep 600\n")
+        entry("x.desktop", "Exec=xev -name blood-beside-hyprctl -geometry 100x100+0+0\n")
+        began = time.monotonic()
+        watch = Watch(opted, "open", token, "x.desktop")
+        xid = watch.window()
+        assert xid and time.monotonic() - began < 5, "a hung hyprctl delayed an X11 window"
+        subprocess.run(["xkill", "-id", str(xid)], env=env, check=True, timeout=5, stdout=subprocess.DEVNULL)
+        assert watch.finish()[0] == 0
+        print("a hung hyprctl leaves X11 windows as they were")
+    finally:
+        for pid in processes:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 def spawn_logged(env, command, path):
     with open(path, "wb") as output:
         return subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT)
@@ -3719,6 +3901,7 @@ def main():
         check_hyprland(env, work)
         check_app_owners(env, work)
         check_launching(env, work)
+        check_wayland(env, work)
         check_click_focus(env, work, wm)
 
         for args in (["--allow-input"], ["--window", "0"], ["--window", "not-a-xid"]):

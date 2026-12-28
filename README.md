@@ -112,6 +112,35 @@ Under Hyprland the agent uses `hyprctl` to resize windows, to raise a covered
 window before a click, to focus an unfocused one that is clicked, which may switch
 workspace, and to move one that hangs off its monitor back onto it.
 
+### Wayland windows
+
+A consumer that sets `X11_BRIDGE_WAYLAND=1` for an operation also gets Hyprland's
+native Wayland windows, such as Omarchy's Agent and Herdr terminals. Without it
+every operation behaves as above.
+
+| Line or operation | Meaning |
+| --- | --- |
+| `wl:N` | A Wayland window of this launch; `N` is the low 32 bits of its Hyprland address |
+| `--desktop attach-app TOKEN wl:N ID` | Streams it with `wayland-bridge-agent` |
+| `choose`, then `agent<TAB>ID` lines | Omarchy has no default agent; nothing was launched |
+| `--desktop open-agent TOKEN APPID AGENTID` | Runs `omarchy-default-agent AGENTID`, then prints the windows |
+
+`attach-app` replaces itself with the `wayland-bridge-agent` installed in the
+same folder. It needs one that accepts `--pid`.
+
+A window belongs to a launch when its process carries the launch's mark. `open`
+also shows an already open window when its class is exactly the entry's
+`StartupWMClass` and, unless the class starts with `org.omarchy.`, its program is
+the entry's. An entry with `X-Omarchy-Dock-Click=new` always starts another, as
+it does from Omarchy's launcher.
+
+Terminal entries are those whose command runs `omarchy-agent`,
+`omarchy-launch-terminal`, `omarchy-launch-terminal-herdr`, `omarchy-launch-tui`,
+`omarchy-launch-or-focus-tui`, `omarchy-launch-floating-terminal-with-presentation`
+or `xdg-terminal-exec`. For these alone, the launch gets the user manager's
+environment instead of the SSH login's, no X11 toolkit overrides, and its
+standard error is kept to explain a window that never appears.
+
 Chromium and Omarchy web apps each run in their own data directory under
 `$XDG_DATA_HOME/omarchy-launchpad`, because Chromium would otherwise hand the
 request to a browser that is already running. A running AppImage is found through
