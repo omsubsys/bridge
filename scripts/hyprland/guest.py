@@ -212,8 +212,11 @@ class Stream:
     def __init__(self, args, control=CONTROL, env=None):
         self.process = subprocess.Popen([AGENT, *args], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.kinds, self.titles, self.frame, self.generation, self.frames = [], [], None, None, 0
+        self.said = []
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
+        self.listener = threading.Thread(target=lambda: self.said.extend(self.process.stderr), daemon=True)
+        self.listener.start()
         until(lambda: self.generation or self.process.poll() is not None, "the agent's hello")
         assert self.generation, self.error()
         assert self.offered == control, f"offered capabilities {self.offered}"
@@ -237,9 +240,11 @@ class Stream:
                 self.frames += 1
 
     def error(self):
-        if self.process.poll() is None:
-            return "(agent still running)"
-        return f"agent exit {self.process.returncode}: {self.process.stderr.read().decode(errors='replace').strip()}"
+        running = self.process.poll() is None
+        if not running:
+            self.listener.join(2)
+        said = b"".join(self.said).decode(errors="replace").strip()
+        return f"(agent still running) {said}" if running else f"agent exit {self.process.returncode}: {said}"
 
     def alive(self):
         time.sleep(0.2)  # time to fail in; surviving raises no event
@@ -1526,7 +1531,8 @@ def types_only_into(app, stream, other, text):
     try:
         until(lambda: app.typed() == want, "the line", 5)
     except AssertionError:
-        raise AssertionError(f"wanted {want!r}, got {app.typed()!r}; {stream.error()}")
+        raise AssertionError(f"wanted {want!r}, got {app.typed()!r}; the focus is on {active()}, "
+                             f"not {app.client['address']}; {stream.error()}")
     assert app.mouse()[clicks:] == [0], f"the click arrived as {app.mouse()[clicks:]}"
     assert other.log() == beside, f"the other window received {other.log()[len(beside):]!r}"
 
@@ -1602,6 +1608,14 @@ def a_chosen_agent_opens_and_takes_input(desk):
     types_only_into(app, app.attach(), other, "Chosen")
     # Now that there is a default, opening the entry asks nothing.
     assert Terminal(desk, "native-pick.desktop").lines[0] == "dock-new"
+
+
+@check
+def a_native_window_loses_no_key(desk):
+    other, app = Terminal(desk, "native-new.desktop"), Terminal(desk, "native-new.desktop")
+    stream = app.attach()
+    for line in range(40):
+        types_only_into(app, stream, other, f"Line_{line}")
 
 
 # The compositor.
