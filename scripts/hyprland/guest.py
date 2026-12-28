@@ -781,8 +781,56 @@ def a_click_reaches_a_sized_window_under_another(windows):
     under.click()
     until(lambda: ("272", "1") in buttons(log()) or under.process.poll() is not None, "the click")
     alive(under)
+    # And back again.
+    focus(other)
+    over.motion(300, 200)
+    over.click()
+    until(lambda: [c["address"] for c in clients()][-1] == other["address"] or over.process.poll() is not None,
+          "the other window back on top")
+    alive(over)
     under.stop()
     over.stop()
+
+
+@check
+def never_raises_over_a_window_the_bridge_did_not_float(windows):
+    window, log = windows.viewer("/tmp/under.log")
+    other, other_log = windows.viewer("/tmp/over.log")
+    agent = Agent(window).ready()
+    agent.send(RESIZE, struct.pack("<II", 600, 400))
+    until(lambda: find(window["address"])["size"] == [600, 400] or agent.process.poll() is not None, "the size")
+    assert "wayland-bridge-floated" in find(window["address"])["tags"], find(window["address"])
+    dispatch(f"hl.dsp.window.move({{window = 'address:{window['address']}', x = 100, y = 100, relative = false}})")
+    float_at(other, 100, 100, 600, 400)
+    focus(window)
+    before = received(other_log)
+    agent.motion(300, 200)
+    agent.click()
+    agent.key(0x61, True)
+    agent.key(0x61, False)
+    until(lambda: keys(log(), 0) or agent.process.poll() is not None, "the key after the click")
+    alive(agent)
+    order = [c["address"] for c in clients()]
+    assert order.index(other["address"]) > order.index(window["address"]), order
+    assert received(other_log) == before and ("272", "1") not in buttons(log()), (other_log(), log())
+    agent.stop()
+
+
+@check
+def resizes_nothing_while_a_window_is_fullscreen(windows):
+    window, _ = windows.terminal()
+    other, _ = windows.open(["foot", "sh", "-c", "sleep 60"], lambda: True)
+    target = f"window = 'address:{other['address']}'"
+    dispatch(f"hl.dsp.window.fullscreen({{mode = 'fullscreen', action = 'set', {target}}})")
+    until(lambda: find(other["address"])["fullscreen"] != 0, "fullscreen")
+    before = find(window["address"])["size"]
+    agent = Agent(window).ready()
+    agent.send(RESIZE, struct.pack("<II", 500, 320))
+    time.sleep(1)
+    alive(agent)
+    assert find(window["address"])["size"] == before and not find(window["address"])["floating"], find(window["address"])
+    agent.stop()
+    dispatch(f"hl.dsp.window.fullscreen({{mode = 'fullscreen', action = 'unset', {target}}})")
 
 
 @check

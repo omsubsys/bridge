@@ -269,8 +269,9 @@ pub fn inside(clients: Vec<Client>, own: u64, x: i64, y: i64) -> bool {
     contains(x, y, clients[own].x, clients[own].y, clients[own].width, clients[own].height, 0)
 }
 
-/// Whether the pointer at `x, y` reaches `clients[own]`.
-pub fn under_pointer(clients: Vec<Client>, own: u64, monitors: Vec<Monitor>, layers: Vec<Area>, x: i64, y: i64) -> bool {
+/// Whether anything but other windows keeps the pointer at `x, y` from
+/// `clients[own]`.
+priv fn reachable(clients: Vec<Client>, own: u64, monitors: Vec<Monitor>, layers: Vec<Area>, x: i64, y: i64) -> bool {
     if !clients[own].is_listed() || !clients[own].accepts_input || !shown(clients[own], monitors) { return false }
     if !on_a_monitor(monitors, x, y) { return false }
     // A special workspace dims and blocks what is under it.
@@ -282,16 +283,55 @@ pub fn under_pointer(clients: Vec<Client>, own: u64, monitors: Vec<Monitor>, lay
     for area in layers {
         if contains(x, y, area.x, area.y, area.width, area.height, 0) { return false }
     }
+    true
+}
+
+/// Whether `clients[i]` takes the pointer at `x, y` from `clients[own]`.
+priv fn covers(clients: Vec<Client>, i: u64, own: u64, monitors: Vec<Monitor>, x: i64, y: i64) -> bool {
+    if i == own || !clients[i].mapped || clients[i].hidden || !clients[i].accepts_input { return false }
+    let edge: i64 = if clients[i].floating { std.num.max(EDGE, clients[i].grab) } else { 0 }
+    // A floating group's bar is drawn above it.
+    let bar: i64 = if clients[i].floating { clients[i].bar } else { 0 }
+    if !contains(x, y, clients[i].x, clients[i].y - bar, clients[i].width, clients[i].height + bar, edge) { return false }
+    if !shown(clients[i], monitors) { return false }
     let base = level(clients, own)
+    let other = level(clients, i)
+    other > base || (other == base && clients[i].floating && i > own)
+}
+
+/// Whether the pointer at `x, y` reaches `clients[own]`.
+pub fn under_pointer(clients: Vec<Client>, own: u64, monitors: Vec<Monitor>, layers: Vec<Area>, x: i64, y: i64) -> bool {
+    if !reachable(clients, own, monitors, layers, x, y) { return false }
     for i in 0..clients.len() {
-        if i == own || !clients[i].mapped || clients[i].hidden || !clients[i].accepts_input { continue }
-        let edge: i64 = if clients[i].floating { std.num.max(EDGE, clients[i].grab) } else { 0 }
-        // A floating group's bar is drawn above it.
-        let bar: i64 = if clients[i].floating { clients[i].bar } else { 0 }
-        if !contains(x, y, clients[i].x, clients[i].y - bar, clients[i].width, clients[i].height + bar, edge) { continue }
-        if !shown(clients[i], monitors) { continue }
-        let other = level(clients, i)
-        if other > base || (other == base && clients[i].floating && i > own) { return false }
+        if covers(clients, i, own, monitors, x, y) { return false }
     }
     true
+}
+
+/// Whether raising `clients[own]` would uncover `x, y` without putting it over
+/// anything it should stay under: every window there must be one that a bridge
+/// agent floated. Dialogs float by themselves, so they are never among those.
+/// Any program of the same user can set the tag, so it only narrows the choice.
+pub fn may_raise(clients: Vec<Client>, own: u64, monitors: Vec<Monitor>, layers: Vec<Area>, x: i64, y: i64) -> bool {
+    if !reachable(clients, own, monitors, layers, x, y) { return false }
+    if !clients[own].floating || clients[own].fullscreen != 0i64 { return false }
+    // Raising also puts a window over a fullscreen one.
+    if fullscreen_beside(clients, own) { return false }
+    let found = false
+    for i in 0..clients.len() {
+        if !covers(clients, i, own, monitors, x, y) { continue }
+        if !clients[i].tagged || !clients[i].floating || clients[i].pinned { return false }
+        if level(clients, i) != level(clients, own) { return false }
+        found = true
+    }
+    found
+}
+
+/// Whether `clients[own]`, or a window on its workspace, is fullscreen or
+/// maximized.
+pub fn fullscreen_beside(clients: Vec<Client>, own: u64) -> bool {
+    for c in clients {
+        if c.mapped && c.fullscreen != 0i64 && c.workspace == clients[own].workspace { return true }
+    }
+    clients[own].fullscreen != 0i64
 }

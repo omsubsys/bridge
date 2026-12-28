@@ -165,9 +165,16 @@ compositor failure cannot guarantee input cleanup.
 
 `Resize { width, height }` is available when `CAP_RESIZE` is negotiated and the
 consumer is not paused. The size is in frame pixels. A tiled window is sized by
-Hyprland's layout, so the agent floats it first and leaves it floating. Floating
-windows can cover one another, so a button press on a covered part of a window
-the consumer has sized raises it first.
+Hyprland's layout, so the agent floats it first, tags it
+`wayland-bridge-floated` and leaves it floating. It resizes nothing while a
+window on the workspace is fullscreen or maximized, nor a tiled window in a
+group; the stream then goes on at the window's own size.
+
+Floating windows can cover one another, so a button press on a covered part of a
+window the consumer has sized raises it first, but only if it has the focus and
+everything covering the point is a floating, unpinned window with that tag.
+Dialogs and other windows that float by themselves never have it. Otherwise the
+press is dropped. The tag is a hint: any program of the same user can set it.
 
 `--pid PID`, with `--window`, refuses a window that process does not own.
 Hyprland reuses the addresses of closed windows, so a caller that chose a

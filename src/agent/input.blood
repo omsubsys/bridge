@@ -20,6 +20,8 @@ pub struct State {
     priv frame: Option<(u32, u32)>
     /// The consumer has sized the window, so it floats among others that do.
     priv sized: bool
+    /// The process the window must belong to.
+    priv owner: Option<i64>
     priv locked: u32
     priv started: u64
     /// When a dropped input was last reported, or 0, and how many since.
@@ -36,6 +38,7 @@ pub fn State.new(address: u64, window: u32, started: u64) -> State {
         position: .None
         frame: .None
         sized: false
+        owner: .None
         locked: 0
         started: started
         said: 0
@@ -47,8 +50,22 @@ priv fn State.time(s: State) -> u32 needs { std.sys.Clock } {
     ((std.sys.Clock.now() - s.started) / 1000000).to_u32()
 }
 
+/// Input goes only to a window of `pid`: an address is reused.
+pub fn State.owned_by(mut s: State, pid: i64) {
+    s.owner = .Some(pid)
+}
+
+priv fn State.owns(s: State, client: hypr.Client) fails { sys.Failed } {
+    if s.owner is .Some(pid) { client.check_owner(pid)? }
+}
+
 priv fn State.focused(s: State, h: hypr.Hyprland) -> bool needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
-    h.active_address()? == .Some(s.address)
+    if h.active_address()? != .Some(s.address) { return false }
+    if s.owner.is_some() {
+        let .Some(client) = h.window(s.window)? else { return false }
+        s.owns(client)?
+    }
+    true
 }
 
 /// Whether anything is held that must be released if focus is lost.
@@ -124,6 +141,7 @@ priv fn State.locate(s: State, h: hypr.Hyprland, x: u32, y: u32) -> (i64, i64) n
     let .Some(client) = h.window(s.window)? else {
         fail sys.Failed { reason: "selected window vanished" }
     }
+    s.owns(client)?
     let .Some(found) = s.point(client, x, y)? else {
         fail sys.Failed { reason: "pointer outside window" }
     }
@@ -139,8 +157,8 @@ priv struct View {
     /// Nothing is over the window there, so the pointer reaches it.
     exposed: bool
     focused: bool
-    /// The window floats, so it can be raised.
-    floating: bool
+    /// Raising the window would uncover the position and nothing else.
+    raisable: bool
     follows: bool
     /// The pointer is at the position.
     there: bool
@@ -184,6 +202,7 @@ priv fn State.look(s: State, h: hypr.Hyprland, x: u32, y: u32) -> Option<View> n
     let .Some(index) = hypr.index_of(scene.clients, s.window)? else {
         fail sys.Failed { reason: "selected window vanished" }
     }
+    s.owns(scene.clients[index])?
     let .Some((global_x, global_y)) = s.point(scene.clients[index], x, y)? else { return .None }
     let landed = if scene.pointer is .Some((at_x, at_y)) {
         hypr.inside(scene.clients, index, at_x, at_y) &&
@@ -197,7 +216,7 @@ priv fn State.look(s: State, h: hypr.Hyprland, x: u32, y: u32) -> Option<View> n
         landed: landed
         exposed: hypr.under_pointer(scene.clients, index, scene.monitors, scene.layers, global_x, global_y)
         focused: scene.active == .Some(s.address)
-        floating: scene.clients[index].floating
+        raisable: hypr.may_raise(scene.clients, index, scene.monitors, scene.layers, global_x, global_y)
         follows: scene.follows
         there: scene.pointer == .Some((global_x, global_y))
         pointer: scene.pointer
@@ -282,8 +301,10 @@ priv fn State.click(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, 
             view = s.view(h, x, y)?
         }
         // Windows the consumers sized float over one another, where the layout
-        // kept them apart. A press brings its own window to the front.
-        if !view.exposed && view.floating && s.sized {
+        // kept them apart. A press brings its own window to the front of them,
+        // once it has the focus: Hyprland refuses that under a modal dialog, a
+        // session lock or a launcher, and answers that all is well.
+        if !view.exposed && view.focused && view.raisable && s.sized {
             h.raise_window(s.address)?
             view = s.view(h, x, y)?
         }
