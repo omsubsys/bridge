@@ -192,7 +192,7 @@ priv fn names_connection(info: str, connection: u64) -> bool {
 priv fn entry(id: str, exec: str) -> entries.App {
     entries.App {
         id: id.clone(), name: "A", path: "/a", exec: .Some(exec.clone()), command: .None
-        startup_wm_class: .None, dbus_activatable: false
+        startup_wm_class: .None, dbus_activatable: false, dock_click_new: false
     }
 }
 

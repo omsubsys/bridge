@@ -1,0 +1,187 @@
+namespace native
+
+// Windows Hyprland draws from Wayland clients, which the X server never sees.
+// They are listed through hyprctl and streamed by wayland-bridge-agent.
+
+/// How long to wait for hyprctl while X11 windows may be waiting too.
+pub const QUICK_NS: u64 = 500000000
+/// How long when only a Wayland window can be waited for.
+pub const PATIENT_NS: u64 = 2000000000
+/// How long for the last look before a launch is given up on.
+pub const LAST_NS: u64 = 5000000000
+/// After hyprctl hangs, leave it alone this long: well under the wait for a
+/// first window, so that one slow answer cannot hide it.
+const REST_NS: u64 = 2000000000
+/// How many times `ask` tries.
+const ATTEMPTS: u64 = 3
+/// The streaming agent, installed beside this one.
+const STREAMER: str = "wayland-bridge-agent"
+
+pub struct Window {
+    /// The low 32 bits of the address, which names it to the streaming agent.
+    pub id: u32
+    pub pid: u32
+    pub class: str
+    /// Mapped but not shown, such as a background tab of a group.
+    pub hidden: bool
+    /// How long since it had the focus: 0 is the window that has it.
+    pub focus: u64
+}
+
+/// The way to ask about Wayland windows. An empty `hyprctl` is no way.
+pub struct Compositor {
+    priv hyprctl: str
+    priv resume_at: u64
+    priv logged: bool
+}
+
+/// The first absolute `PATH` directory's file of this name. Relative entries
+/// are skipped.
+pub fn program(name: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in path.split(":") {
+        if !dir.starts_with("/") { continue }
+        let found = std.path.join(dir, name)
+        let stat = std.sys.Fs.stat(found) catch { std.sys.IoError { .. } => continue }
+        if stat.kind is .File || stat.kind is .Symlink { return .Some(found) }
+    }
+    .None
+}
+
+pub fn absent() -> Compositor {
+    Compositor { hyprctl: "", resume_at: 0, logged: false }
+}
+
+/// Absent outside Hyprland and without hyprctl.
+pub fn connect() -> Compositor needs { std.sys.Env, std.sys.Fs } {
+    if (std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "").is_empty() { return absent() }
+    let .Some(hyprctl) = program("hyprctl", std.sys.Env.var("PATH") ?? "") else { return absent() }
+    Compositor { hyprctl: hyprctl, resume_at: 0, logged: false }
+}
+
+pub fn Compositor.present(c: Compositor) -> bool { !c.hyprctl.is_empty() }
+
+/// The mapped Wayland windows, or `.None` when Hyprland did not say within
+/// `timeout_ns`, or hung a moment ago.
+pub fn Compositor.windows(mut c: Compositor, timeout_ns: u64) -> Option<Vec<Window>> needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if std.sys.Clock.now() < c.resume_at { return .None }
+    c.look(timeout_ns)
+}
+
+/// Ask until Hyprland answers, a few times, for when nothing can go on without
+/// the answer.
+pub fn Compositor.ask(mut c: Compositor) -> Option<Vec<Window>> needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    for _ in 0..ATTEMPTS {
+        if c.look(PATIENT_NS) is .Some(windows) { return .Some(windows) }
+    }
+    .None
+}
+
+/// One query, whether or not it hung a moment ago.
+pub fn Compositor.look(mut c: Compositor, timeout_ns: u64) -> Option<Vec<Window>> needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let began = std.sys.Clock.now()
+    if !c.present() { return .None }
+    let argv: Vec<str> = [c.hyprctl.clone(), "-j", "clients"]
+    let output = spawn.capture(argv, spawn.environment(), timeout_ns) catch { std.sys.IoError { .. } => .None }
+    let found = if output is .Some(text) { parse(text.view_of()) } else { .None }
+    if found.is_none() {
+        let ended = std.sys.Clock.now()
+        if ended - began >= timeout_ns { c.resume_at = ended + REST_NS }
+        if !c.logged {
+            c.logged = true
+            std.sys.Stdio.eprintln("x11-bridge-agent: hyprctl did not list the windows, so Wayland windows may be missed")
+        }
+    }
+    found
+}
+
+priv fn member(value: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = value else { return .None }
+    for i in 0..keys.len() {
+        if keys[i] == name { return .Some(values[i].clone()) }
+    }
+    .None
+}
+
+/// Entries that are unmapped, drawn by Xwayland or incomplete are left out.
+priv fn window(value: std.json.Value) -> Option<Window> {
+    let .Some(.Bool { value: mapped }) = member(value, "mapped") else { return .None }
+    let .Some(.Bool { value: xwayland }) = member(value, "xwayland") else { return .None }
+    if !mapped || xwayland { return .None }
+    let .Some(.Str { value: address }) = member(value, "address") else { return .None }
+    let .Some(.Number { value: owner }) = member(value, "pid") else { return .None }
+    let pid = std.num.parse_u64(owner.text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if pid == 0 || pid > 0x7fffffff { return .None }
+    let bytes = std.bytes.of_str(address)
+    if !address.starts_with("0x") || bytes.len() < 3 { return .None }
+    let at: u64 = 2
+    let number = std.bytes.parse_u64(bytes.view_of(), 16, mut at) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    let id = (number & 0xffffffff).to_u32()
+    if at != bytes.len() || id == 0 { return .None }
+    let class = if member(value, "class") is .Some(.Str { value: text }) { text.clone() } else { "" }
+    let hidden = member(value, "hidden") is .Some(.Bool { value: true })
+    let focus: u64 = if member(value, "focusHistoryID") is .Some(.Number { value: since }) {
+        std.num.parse_u64(since.text) catch { std.Malformed { .. } | std.Overflow { .. } => std.u64.MAX }
+    } else {
+        std.u64.MAX
+    }
+    .Some(Window { id: id, pid: pid.to_u32(), class: class, hidden: hidden, focus: focus })
+}
+
+/// `.None` when this is not Hyprland's client list.
+pub fn parse(response: [u8]) -> Option<Vec<Window>> {
+    let value = std.json.decode_value_bytes(response, 128) catch { std.json.Bad { .. } => return .None }
+    let .List { items } = value else { return .None }
+    let out = Vec.new<Window>()
+    for i in 0..items.len() {
+        if window(items[i]) is .Some(found) { out.push(found.clone()) }
+    }
+    .Some(out)
+}
+
+/// Become the streaming agent, which keeps this process's standard streams.
+pub fn hand_off(id: u32, pid: u32) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { stream.Stopped } {
+    let own = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => fail stream.Stopped { reason: "cannot find this agent's own path" }
+    }
+    let folder = std.path.parent(own) catch {
+        std.NotFound { .. } => fail stream.Stopped { reason: "cannot find this agent's own folder" }
+    }
+    let streamer = std.path.join(folder, STREAMER)
+    if !(std.sys.Fs.exists(streamer) ?? false) {
+        fail stream.Stopped { reason: "Wayland windows need $STREAMER beside x11-bridge-agent. Use Set up access in Manage Machines to install the bridge agent." }
+    }
+    let display = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    let instance = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    if display.is_empty() || instance.is_empty() {
+        fail stream.Stopped { reason: "The desktop session did not say which Wayland display and Hyprland instance to use." }
+    }
+    let argv: Vec<str> = [
+        streamer.clone(), "--wayland-display", display, "--instance", instance,
+        "--window", "$id", "--pid", "$pid", "--allow-input"
+    ]
+    let _ = std.sys.ProcSys.execve(streamer, argv, spawn.environment()) catch {
+        std.os.Errno { .. } => fail stream.Stopped { reason: "cannot start $STREAMER" }
+    }
+}
+
+test "only mapped Wayland windows with an owner are listed" {
+    let reply = r#"[
+        {"address":"0x55aa123456789","mapped":true,"xwayland":false,"pid":42,"class":"foot","hidden":false},
+        {"address":"0x2","mapped":true,"xwayland":true,"pid":42,"class":"x"},
+        {"address":"0x3","mapped":false,"xwayland":false,"pid":42},
+        {"address":"0x4","mapped":true,"xwayland":false,"pid":-1},
+        {"address":"0x100000000","mapped":true,"xwayland":false,"pid":1},
+        {"address":"nope","mapped":true,"xwayland":false,"pid":1},
+        {"address":"0x5","mapped":true,"xwayland":false,"pid":7,"hidden":true}
+    ]"#
+    let parsed = parse(std.bytes.of_str(reply).view_of())
+    assert parsed.is_some()
+    let found = parsed ?? Vec.new<Window>()
+    assert found.len() == 2
+    assert found[0].id == 0x23456789 && found[0].pid == 42 && found[0].class == "foot" && !found[0].hidden
+    assert found[1].id == 5 && found[1].hidden
+    assert parse(std.bytes.of_str("{}").view_of()).is_none()
+    assert parse(std.bytes.of_str("unknown request").view_of()).is_none()
+}

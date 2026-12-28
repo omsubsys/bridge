@@ -34,6 +34,8 @@ pub struct App {
     pub command: Option<Vec<str>>
     pub startup_wm_class: Option<str>
     pub dbus_activatable: bool
+    /// Omarchy's dock opens another window of it instead of showing one.
+    pub dock_click_new: bool
 }
 
 /// Undo the string escapes of the desktop-entry specification.
@@ -336,6 +338,7 @@ priv fn application(id: str, path: str, group: Vec<Entry>, locales: Vec<str>, de
         command: command(group, path)
         startup_wm_class: field(group, "StartupWMClass")
         dbus_activatable: flag(group, "DBusActivatable")
+        dock_click_new: field(group, "X-Omarchy-Dock-Click") == .Some("new")
     })
 }
 
