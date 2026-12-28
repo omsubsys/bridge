@@ -34,6 +34,13 @@ TESTS = []
 MARKERS = itertools.count(200)
 
 
+def alone(function):
+    """Run after the others, by itself: it times the agent, and the stand-ins of
+    tests beside it take the same interpreter lock."""
+    function.alone = True
+    return function
+
+
 def test(function):
     TESTS.append(function)
     return function
@@ -1041,6 +1048,7 @@ def queued_wheel_steps_share_a_look(fixture):
     assert len(fixture.hypr.log) - start <= 8, len(fixture.hypr.log) - start
 
 
+@alone
 @test
 def a_long_scroll_leaves_frames_and_keys_flowing(fixture):
     stream = focused(fixture)
@@ -1054,6 +1062,7 @@ def a_long_scroll_leaves_frames_and_keys_flowing(fixture):
     time.sleep(1)
     idle = (captured() - captures) / (time.monotonic() - started)
     captures, started = captured(), time.monotonic()
+    asked = len(fixture.hypr.log)
     for i in range(150):
         # The position is repeated with every other step, as some consumers do.
         if i % 2:
@@ -1068,6 +1077,19 @@ def a_long_scroll_leaves_frames_and_keys_flowing(fixture):
     # Frames that wait for the scrolling to stop come to almost none.
     frames = (captured() - captures) / (sent - started)
     assert frames > 0.3 * idle, (frames, idle)
+    # The frame rate depends on the machine. What scrolling costs Hyprland does
+    # not: each motion acted on asks where the window is and who has the focus,
+    # then warps, and each run of wheel steps looks once.
+    asked = fixture.hypr.log[asked:]
+    warps = sum(r.startswith("dispatch movecursor ") for r in asked)
+    scenes = sum(r.startswith("[[BATCH]]") for r in asked)
+    where = asked.count("j/clients")
+    focus = asked.count("j/activewindow")
+    assert 0 < warps <= 75, warps
+    assert where <= warps, (where, warps)
+    assert focus <= warps + 4, (focus, warps)
+    assert scenes <= 2 * warps + 4, (scenes, warps)
+    assert len(asked) == warps + scenes + where + focus, sorted(set(asked))
 
 
 @test
@@ -1646,7 +1668,7 @@ def a_window_that_cannot_be_brought_up_as_it_was_gets_no_press(fixture):
             other.hypr.refused = refused
             stream = covered_tiled(other)
             if moved:
-                other.hypr.after["dispatch tagwindow"] = lambda: other.hypr.clients[0].update(at=[140, 200])
+                other.hypr.after["dispatch alterzorder"] = lambda: other.hypr.clients[0].update(at=[140, 200])
             click(stream)
             stream.key(0x61, True)
             until(lambda: other.hypr.dispatches(), "the press")
@@ -1778,8 +1800,12 @@ def main():
     watchdog = threading.Timer(LIMIT, give_up)
     watchdog.daemon = True
     watchdog.start()
+    together = [t for t in chosen if not getattr(t, "alone", False)]
+    by_itself = [t for t in chosen if getattr(t, "alone", False)]
     with ThreadPoolExecutor(3) as pool:
-        for name, error, seconds in pool.map(lambda t: run_one(agent, t), chosen):
+        results = itertools.chain(pool.map(lambda t: run_one(agent, t), together),
+                                  (run_one(agent, t) for t in by_itself))
+        for name, error, seconds in results:
             print(f"{'FAIL' if error else 'ok  '} {name} ({seconds:.1f}s)", flush=True)
             if error:
                 failures += 1
