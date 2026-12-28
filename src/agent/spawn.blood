@@ -61,6 +61,14 @@ priv fn relayed(argv: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { st
     out
 }
 
+/// Empty the file standard output is. Opening it does that; the descriptor is
+/// not wanted, and kept ones would use up the limit after some 50 MB.
+priv fn empty_output() needs { std.os.Libc } {
+    if (try std.os.Libc.open("/proc/self/fd/1", O_WRONLY | O_TRUNC, 0u32)) is .Ok(opened) {
+        std.os.close_quiet(move std.os.from_raw(opened))
+    }
+}
+
 /// Copy standard input to standard output, a file opened for appending, until
 /// every writer has closed it. The file never holds more than `RELAY_LIMIT`
 /// bytes and always ends with the latest, so a program left running for days
@@ -75,7 +83,7 @@ pub fn relay() needs { std.os.Libc } {
         if n <= 0i64 { break }
         let count = n.to_u64()
         if written + count > RELAY_LIMIT {
-            let _ = try std.os.Libc.open("/proc/self/fd/1", O_WRONLY | O_TRUNC, 0u32)
+            empty_output()
             let _ = try std.os.Libc.write(1, tail.view_of())
             written = tail.len()
         }

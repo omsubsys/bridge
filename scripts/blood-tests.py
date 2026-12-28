@@ -3853,6 +3853,16 @@ def check_wayland(env, work):
         assert watch.line() == "wl:10" and watch.finish()[0] == 0
         print("a terminal's messages are bounded")
 
+        # Nor does the bound wear out: it is met every 48 KB or so, here some
+        # sixty times with sixteen open files allowed.
+        kept = home / "relay.log"
+        with open(kept, "ab") as out:
+            relay = subprocess.run(["bash", "-c", f"ulimit -n 16; exec {BLOOD_AGENT} --relay-log"], env=env,
+                                   input=b"x" * 3_000_000 + b"the end", stdout=out, timeout=30)
+        text = kept.read_bytes()
+        assert relay.returncode == 0 and len(text) <= 65536 and text.endswith(b"the end"), len(text)
+        print("a relay truncates its file for as long as it runs")
+
         # However the messages arrive, the last one explains the failure.
         program(tools / "noisy", "for i in $(seq 1 4000); do echo \"warning $i\" >&2; done\n"
                                  "echo the real error >&2\n")
