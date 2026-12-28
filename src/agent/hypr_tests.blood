@@ -267,3 +267,18 @@ test "a batch reply splits into its objects and lists" {
     let (start, end) = parts[1]
     assert view[start] == '[' && view[end - 1] == ']'
 }
+
+test "a window is refused to a process that does not own it" {
+    let clients = parse_clients(std.bytes.of_str(r#"[{"address":"1","pid":42},{"address":"2"}]"#).view_of())?
+    assert clients[0].pid == 42 && clients[1].pid == 0
+    for i in 0..clients.len() {
+        let refused = try {
+            clients[i].check_owner(if i == 0 { 43 } else { 42 })?
+            false
+        } catch {
+            sys.Failed { .. } => true
+        }
+        assert refused
+    }
+    clients[0].check_owner(42)?
+}

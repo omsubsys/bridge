@@ -429,6 +429,8 @@ class Hyprland:
             if command.startswith("focuswindow address:"):
                 if self.focus_moves:
                     self.active = command.split(":", 1)[1]
+            elif command.startswith("setfloating address:"):
+                self.clients[0]["floating"] = True
             elif command.startswith("resizewindowpixel exact ") and self.resizes:
                 width, height = command.split(" ")[2], command.split(" ")[3].split(",")[0]
                 self.clients[0]["size"] = [int(width), int(height)]
@@ -442,6 +444,7 @@ def from_lua(command):
         (r"hl\.dsp\.cursor\.move\(\{x = (-?\d+), y = (-?\d+)\}\)", r"movecursor \1 \2"),
         (r"hl\.dsp\.window\.resize\(\{x = (\d+), y = (\d+), relative = false, window = 'address:(\w+)'\}\)",
          r"resizewindowpixel exact \1 \2,address:\3"),
+        (r"hl\.dsp\.window\.float\(\{window = 'address:(\w+)', action = 'set'\}\)", r"setfloating address:\1"),
     ):
         if match := re.fullmatch(pattern_, command):
             return match.expand(plain)
@@ -452,7 +455,7 @@ def client(**changes):
     value = {
         "address": ADDRESS, "mapped": True, "hidden": False, "at": [100, 200], "size": [96, 64],
         "title": "Fixture Window", "class": "fixture", "monitor": 0,
-        "floating": False, "workspace": {"id": 1, "name": "1"},
+        "floating": False, "workspace": {"id": 1, "name": "1"}, "pid": 4242,
     }
     value.update(changes)
     return value
@@ -521,10 +524,12 @@ class Fixture:
         return packets(out)
 
     def stream(self, allow_input=False, window=ADDRESS, display="wayland-test", handshake=True, read=True,
-               ignoring=None, errors=subprocess.PIPE):
+               ignoring=None, errors=subprocess.PIPE, pid=None):
         args = ["--wayland-display", display, "--instance", "test", "--window", window]
         if allow_input:
             args.append("--allow-input")
+        if pid is not None:
+            args += ["--pid", str(pid)]
         stream = Stream(self, args, read, ignoring, errors)
         self.processes.append(stream)
         if read:

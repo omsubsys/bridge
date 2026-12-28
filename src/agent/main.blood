@@ -1,6 +1,6 @@
 namespace agent
 
-const USAGE: str = "usage: wayland-bridge-agent --wayland-display DISPLAY --instance SIGNATURE [--window ID [--allow-input]]"
+const USAGE: str = "usage: wayland-bridge-agent --wayland-display DISPLAY --instance SIGNATURE [--window ID [--pid PID] [--allow-input]]"
 
 priv fn refused(reason: str) -> sys.Failed {
     sys.Failed { reason: reason.clone() }
@@ -41,10 +41,30 @@ priv fn parse_window(text: str) -> u32 fails { sys.Failed } {
     value.to_u32()
 }
 
+/// A process id: decimal, positive and no more than a `pid_t` holds.
+priv fn parse_pid(text: str) -> i64 fails { sys.Failed } {
+    let bytes = std.bytes.of_str(text)
+    let value: u64 = 0
+    for c in bytes.view_of() {
+        if c < '0' || c > '9' {
+            fail refused("invalid process id")
+        }
+        value = value * 10 + (c - '0').to_u64()
+        if value > 0x7fffffff {
+            fail refused("invalid process id")
+        }
+    }
+    if value == 0 {
+        fail refused("invalid process id")
+    }
+    value.to_i64()
+}
+
 priv struct Options {
     display: str
     instance: str
     window: Option<u32>
+    pid: Option<i64>
     allow_input: bool
 }
 
@@ -52,6 +72,7 @@ priv fn parse_options(args: Vec<str>) -> Options fails { sys.Failed } {
     let display: Option<str> = .None
     let instance: Option<str> = .None
     let window: Option<u32> = .None
+    let pid: Option<i64> = .None
     let allow_input = false
     let i: u64 = 0
     while i < args.len() {
@@ -66,6 +87,9 @@ priv fn parse_options(args: Vec<str>) -> Options fails { sys.Failed } {
         } else if arg == "--window" && window.is_none() && valued {
             i += 1
             window = .Some(parse_window(args[i])?)
+        } else if arg == "--pid" && pid.is_none() && valued {
+            i += 1
+            pid = .Some(parse_pid(args[i])?)
         } else if arg == "--allow-input" && !allow_input {
             allow_input = true
         } else {
@@ -79,10 +103,10 @@ priv fn parse_options(args: Vec<str>) -> Options fails { sys.Failed } {
     let .Some(instance) = instance else {
         fail refused("explicit --instance (HYPRLAND_INSTANCE_SIGNATURE) required")
     }
-    if display.is_empty() || (allow_input && window.is_none()) {
+    if display.is_empty() || ((allow_input || pid.is_some()) && window.is_none()) {
         fail refused("invalid agent options")
     }
-    Options { display: display.clone(), instance: instance.clone(), window: window, allow_input: allow_input }
+    Options { display: display.clone(), instance: instance.clone(), window: window, pid: pid, allow_input: allow_input }
 }
 
 /// A fresh random transport identity, never zero.
@@ -150,12 +174,15 @@ priv fn work() -> Option<i32> needs { sys.Shim, std.sys.Host, std.os.Libc } fail
         let .Some(target) = hyprland.window(window)? else {
             fail refused("selected Hyprland window was not found")
         }
+        if options.pid is .Some(pid) {
+            target.check_owner(pid)?
+        }
         let display = if options.display.starts_with("/") {
             options.display.clone()
         } else {
             std.path.join(runtime_dir, options.display)
         }
-        return stream.run(display, hyprland, target, generation, options.allow_input)?
+        return stream.run(display, hyprland, target, options.pid, generation, options.allow_input)?
     }
     let out = catalogue(hyprland.clients()?, generation)?
     write_stdout(out.view_of())?

@@ -346,8 +346,10 @@ priv fn State.press(mut s: State, h: hypr.Hyprland, mut w: wayland.Session, keys
         code = s.keys[at].code
     } else {
         if !pressed { return }
+        // Nothing is held or toggled for it, so its release does nothing too.
         let .Some(found) = keymap.keycode(keysym) else {
-            fail sys.Failed { reason: "keysym has no level-zero keycode" }
+            s.dropped("a key press: the keysym has no level-zero keycode")
+            return
         }
         code = found
         s.locked ^= keymap.locked_mask(keysym)

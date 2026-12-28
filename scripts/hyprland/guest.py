@@ -753,6 +753,49 @@ def resizes_the_window(windows):
 
 
 @check
+def floats_a_tiled_window_to_resize_it(windows):
+    windows.terminal()
+    window, _ = windows.open(["foot", "sh", "-c", "sleep 60"], lambda: True)
+    assert not window["floating"], window
+    agent = Agent(window).ready()
+    agent.send(RESIZE, struct.pack("<II", 500, 320))
+    until(lambda: find(window["address"])["size"] == [500, 320] and agent.frame[:2] == (500, 320)
+          or agent.process.poll() is not None, "the new size")
+    alive(agent)
+    assert find(window["address"])["floating"]
+    agent.stop()
+
+
+@check
+def drops_an_unknown_keysym_and_keeps_typing(windows):
+    window, log = windows.viewer()
+    focus(window)
+    agent = Agent(window).ready()
+    agent.key(0xffe1, True)
+    agent.tap(0x1000263a)  # no key has it
+    agent.key(0xffe1, False)
+    agent.tap(0x62)
+    until(lambda: len(keys(log(), 0)) >= 2 or agent.process.poll() is not None, "the keys")
+    alive(agent)
+    assert {k[1] for k in keys(log(), 1)} == {"Shift_L", "b"}, keys(log(), 1)
+    agent.stop()
+
+
+@check
+def refuses_a_window_of_another_process(windows):
+    window, _ = windows.terminal()
+    number = str(int(window["address"], 16) & 0xFFFFFFFF)
+    args = [AGENT, "--wayland-display", "wayland-1", "--instance", INSTANCE, "--window", number]
+    env = {"XDG_RUNTIME_DIR": RUNTIME}
+    done = subprocess.run(args + ["--pid", str(window["pid"] + 1)], env=env, stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=10)
+    assert done.returncode == 1 and b"belongs to another process" in done.stderr and not done.stdout, done
+    done = subprocess.run(args + ["--pid", str(window["pid"])], env=env, stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=10)
+    assert done.returncode == 0 and done.stdout, done
+
+
+@check
 def follows_the_title_and_reports_closing(windows):
     if os.path.exists("/tmp/rename"):
         os.remove("/tmp/rename")

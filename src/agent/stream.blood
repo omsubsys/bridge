@@ -115,12 +115,15 @@ priv fn Stream.scroll(mut s: Stream) needs { sys.Shim, std.os.Libc, std.sys.Cloc
     }
 }
 
-/// Ask Hyprland for a window whose frames are `width` by `height`.
+/// Ask Hyprland for a window whose frames are `width` by `height`. A tiled
+/// window is sized by the layout, so it is floated first.
 priv fn Stream.resize(mut s: Stream, width: u32, height: u32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
-    let percent: u64 = if s.hyprland.window(s.window)? is .Some(client) {
-        s.hyprland.scale_percent(client)
-    } else {
-        100
+    let percent: u64 = 100
+    if s.hyprland.window(s.window)? is .Some(client) {
+        if !client.floating {
+            s.hyprland.float_window(s.address)?
+        }
+        percent = s.hyprland.scale_percent(client)
     }
     s.hyprland.resize_window(s.address, hypr.unscaled(width, percent), hypr.unscaled(height, percent))?
 }
@@ -392,7 +395,7 @@ priv fn set_nonblocking(fd: i32) -> i32 needs { sys.Shim, std.os.Libc } fails { 
 
 /// Stream one window until EOF, its destruction or a termination signal. The
 /// result is the number of the signal to die by.
-pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, generation: u64, allow_input: bool) -> Option<i32> needs { sys.Shim, std.os.Libc, std.sys.Clock, std.sys.Signals } fails { sys.Failed } {
+pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, pid: Option<i64>, generation: u64, allow_input: bool) -> Option<i32> needs { sys.Shim, std.os.Libc, std.sys.Clock, std.sys.Signals } fails { sys.Failed } {
     if !target.is_listed() {
         fail sys.Failed { reason: "selected Hyprland window is not mapped" }
     }
@@ -408,6 +411,13 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, gene
     let hello = std.bytes.Bytes.new()
     transport.encode(generation, 0, .Hello { capabilities: offered }, mut hello)?
     let events = hyprland.listen()
+    // Again now that a close would be heard: an address is reused.
+    if pid is .Some(expected) {
+        let .Some(now) = hyprland.window(window)? else {
+            fail sys.Failed { reason: "selected Hyprland window was not found" }
+        }
+        now.check_owner(expected)?
+    }
     let s = Stream {
         hyprland: hyprland
         wayland: session

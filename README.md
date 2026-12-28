@@ -149,7 +149,8 @@ not seen.
 Keyboard input accepts level-zero keysyms with explicit modifier key presses,
 matching `x11-bridge`. Keys are translated through the embedded US `pc105`
 keymap to evdev codes; modifier keys update the virtual keyboard modifier mask,
-and lock keys toggle their locked bit. Unsupported keysyms are rejected.
+and lock keys toggle their locked bit. A keysym with no level-zero keycode is
+dropped with a line on standard error, and nothing is held for it.
 Keyboard events are injected only while the selected window has Hyprland
 keyboard focus: pressing a key while unfocused releases held input. Focus loss,
 pause, hide/unmap, transport errors, transport EOF and `SIGHUP`, `SIGINT`,
@@ -164,7 +165,11 @@ compositor failure cannot guarantee input cleanup.
 
 `Resize { width, height }` is available when `CAP_RESIZE` is negotiated and the
 consumer is not paused. The size is in frame pixels. A tiled window is sized by
-Hyprland's layout, so it may not take the exact size.
+Hyprland's layout, so the agent floats it first and leaves it floating.
+
+`--pid PID`, with `--window`, refuses a window that process does not own.
+Hyprland reuses the addresses of closed windows, so a caller that chose a
+window by its process should pass it.
 
 ## Verification
 

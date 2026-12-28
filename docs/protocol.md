@@ -103,7 +103,8 @@ Pause and resume are end-to-end:
 Consumer `Resize { width, height }` is available only when `CAP_RESIZE` was
 negotiated and the consumer has not paused. It asks Hyprland to resize the
 selected window to the logical size matching those frame pixels; the next
-capture reports the actual dimensions.
+capture reports the actual dimensions. A tiled window is floated first, and
+stays floating, because the layout would otherwise decide its size.
 
 ## Input contract
 
@@ -113,8 +114,9 @@ XKB keymap. Keysyms follow the X11-compatible level-zero rule: modifiers are
 explicit key presses (`Shift_L`, `Control_L`, `Alt_L`, `Super_L`, and their
 right-side variants), not levels folded into the main key's keysym. Key events
 are sent as evdev codes (the compositor adds 8 to reach the XKB keycode);
-modifier masks are sent through `modifiers`. Lock keys toggle their locked mask. Unknown level-zero keysyms
-are rejected and terminate the transport.
+modifier masks are sent through `modifiers`. Lock keys toggle their locked mask. A press of a keysym with no
+level-zero keycode is dropped, with a line on standard error; it holds and toggles nothing, and the transport
+continues. Keysym zero terminates the transport.
 
 Pointer events use Hyprland's virtual pointer protocol. Motion is in
 window-local frame pixels; button 1 is left, 2 middle, 3 right, and 4/5 emit
