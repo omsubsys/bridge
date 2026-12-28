@@ -503,6 +503,9 @@ pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) 
         let _ = injector.release(mut d) catch {
             x11.Unavailable { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not release held input")
         }
+        let _ = injector.unmap(mut d) catch {
+            x11.Unavailable { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not restore the keymap")
+        }
     }
     let drain_deadline: u64 = 0
     let focus_due: u64 = 0

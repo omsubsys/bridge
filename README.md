@@ -71,6 +71,16 @@ released on pause, unmap, focus loss, protocol failure and EOF. Physical input,
 grabs by other applications, keyboard layouts and compositor policies still
 affect delivery.
 
+A character with no key in the keymap, sent as a Latin-1 keysym or as
+`0x01000000` plus its code point, is typed by giving it an unused keycode with
+ChangeKeyboardMapping. Up to 32 keycodes are kept until the stream ends, so that
+a slow client can still look a key up, then emptied; past that the least recently
+typed is reused. Every client on the display can read the characters so mapped.
+A root property names each mapped keycode, so the next agent that allows input
+empties what a killed one left. Any other key the keymap lacks, or one with no
+unused keycode left, is ignored and logged. Under XWayland the compositor owns
+the keymap and may replace it at any time.
+
 A keyboard grab by another client leaves the focus where it was, so injected
 keys go to the grabbing client: a screen locker, a launcher such as rofi, or a
 window manager. The agent releases held keys when a grab starts, but keeps held

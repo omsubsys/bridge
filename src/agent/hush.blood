@@ -2,7 +2,7 @@ namespace x11
 
 // What an agent leaves on the server while it runs is recorded there, so a later
 // agent can undo it after this one is killed: keys and buttons held down, and
-// keys whose repeat is off. A record is a root property holding the agent's
+// keys whose repeat is off, and keycodes given a symbol. A record is a root property holding the agent's
 // hidden window id, deleted when what it stands for is undone. Each agent owns
 // one selection named after that id, which the server drops with its client: a
 // record whose agent's selection has no owner is abandoned.
@@ -21,6 +21,7 @@ pub enum Record {
     Button
     Key
     Hushed
+    Mapped
 }
 
 priv fn record_name(kind: Record, number: u64) -> str {
@@ -28,10 +29,11 @@ priv fn record_name(kind: Record, number: u64) -> str {
         .Button => "_X11_BRIDGE_BUTTON_$number"
         .Key => "_X11_BRIDGE_KEY_$number"
         .Hushed => "_X11_BRIDGE_HUSHED_$number"
+        .Mapped => "_X11_BRIDGE_MAPPED_$number"
     }
 }
 
-/// The atom of every record: five buttons, then each keycode held, then hushed.
+/// The atom of every record: five buttons, then each keycode held, then hushed, then mapped.
 pub struct Names {
     priv first: u64
     priv keys: u64
@@ -48,6 +50,7 @@ pub fn Names.atom(n: Names, kind: Record, number: u8) -> u32 {
         .Button => n.atoms[number.to_u64() - 1]
         .Key => n.atoms[5 + number.to_u64() - n.first]
         .Hushed => n.atoms[5 + n.keys + number.to_u64() - n.first]
+        .Mapped => n.atoms[5 + 2 * n.keys + number.to_u64() - n.first]
     }
 }
 
@@ -131,7 +134,7 @@ pub fn recover_input(mut d: Display, xtest: u8, owner: u32) -> Names needs { std
     }
     let first = d.min_keycode.to_u64()
     let keys = d.max_keycode.to_u64() + 1 - first
-    for kind in [Record.Key, Record.Hushed] {
+    for kind in [Record.Key, Record.Hushed, Record.Mapped] {
         for keycode in first..first + keys {
             records.push(Left { kind: kind, number: keycode.to_u8(), atom: 0 })
             wanted.push(record_name(kind, keycode))
@@ -162,12 +165,17 @@ priv fn undo_left(mut d: Display, xtest: u8, left: Vec<Left>) needs { std.os.Lib
     grab_server(mut d)?
     for found in left.view_of() {
         if !abandoned(mut d, found.atom)? { continue }
+        if found.kind is .Mapped {
+            unmap(mut d, found.atom, found.number)?
+            continue
+        }
         let undo = batch()
         match found.kind {
             // XTEST ButtonRelease and KeyRelease.
             .Button => undo.input(d.root, xtest, 5, found.number, 0, 0)
             .Key => undo.input(d.root, xtest, 3, found.number, 0, 0)
             .Hushed => undo.repeat(found.number, true)
+            .Mapped => ()
         }
         undo.forget(d.root, found.atom)
         let _ = undo.send(mut d)?
@@ -194,7 +202,7 @@ pub fn spend_first_key(mut d: Display, xtest: u8) needs { std.os.Libc } fails { 
 }
 
 /// The highest keycode that stands for nothing.
-priv fn key_without_symbols(map: Keymap, min_keycode: u8) -> Option<u8> {
+pub fn key_without_symbols(map: Keymap, min_keycode: u8) -> Option<u8> {
     if map.per == 0 { return .None }
     let key = map.symbols.len() / map.per
     while key > 0 {

@@ -1,0 +1,55 @@
+namespace x11
+
+// Keycodes given a symbol, so that a character without a key can be typed. The
+// record of one holds the symbol after the agent's window: a keycode that no
+// longer stands for it, as after setxkbmap, is left alone.
+
+/// ChangeKeyboardMapping for one keycode. Both levels get the symbol, or the
+/// server would derive the other case of a letter. 0 empties the keycode.
+pub fn Batch.map(mut b: Batch, keycode: u8, keysym: u32) {
+    b.add(request(100, 1, [keycode.to_u32() | 0x200, keysym, keysym]))
+}
+
+/// `record` for a mapped keycode.
+pub fn Batch.record_mapped(mut b: Batch, root: u32, owner: u32, atom: u32, keysym: u32) {
+    // Two 32-bit property values.
+    b.add(request(18, 0, [root, atom, CARDINAL, 32, 2, owner, keysym]))
+}
+
+/// The keycode stands for `keysym` and nothing else.
+pub fn only_symbol(map: Keymap, min_keycode: u8, keycode: u8, keysym: u32) -> bool {
+    let from = (keycode - min_keycode).to_u64() * map.per
+    let found = false
+    for n in from..from + map.per {
+        if map.symbols[n] == keysym { found = true } else if map.symbols[n] != 0 { return false }
+    }
+    found
+}
+
+/// Whether an agent other than `owner` recorded this mapping. Its keycode may
+/// change at any time.
+pub fn mapped_by_other(mut d: Display, atom: u32, owner: u32) -> bool needs { std.os.Libc } fails { Unavailable } {
+    let .Some(property) = get_property(mut d, d.root, atom, 0, 1, false)? else { fail Unavailable {} }
+    property.typ != 0 && property.value.len() >= 4 && std.bytes.load_u32_le(property.value.view_of(), 0) != owner
+}
+
+/// Empty a recorded keycode and drop its record. The caller holds the server
+/// grab. A key still down keeps both, for a later agent.
+pub fn unmap(mut d: Display, atom: u32, keycode: u8) needs { std.os.Libc } fails { Unavailable } {
+    let .Some(property) = get_property(mut d, d.root, atom, 0, 2, false)? else { fail Unavailable {} }
+    let keys = keyboard(mut d)?
+    if keys.is_down(keycode) { return }
+    let undo = batch()
+    if property.value.len() >= 8 && only_symbol(keys.map, d.min_keycode, keycode, std.bytes.load_u32_le(property.value.view_of(), 4)) {
+        undo.map(keycode, 0)
+    }
+    undo.forget(d.root, atom)
+    let _ = undo.send(mut d)?
+}
+
+test "a mapped keycode stands for one symbol only" {
+    let map = Keymap { per: 3, symbols: [0xe9u32, 0xe9, 0, 0x61, 0x41, 0, 0, 0, 0] }
+    assert only_symbol(map, 8, 8, 0xe9)
+    assert !only_symbol(map, 8, 9, 0x61)
+    assert !only_symbol(map, 8, 10, 0xe9)
+}
