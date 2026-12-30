@@ -1,0 +1,10 @@
+**
+!scripts/
+!scripts/Dockerfile.blood
+!scripts/clang-static
+!scripts/mock.py
+!scripts/e2e.py
+!src/
+!src/**
+src/**/.blood/
+src/**/.blood/**

@@ -1,0 +1,77 @@
+namespace transport
+
+priv fn accepts(mut c: Consumer, move message: protocol.Message, generation: u64, window: u64) -> bool {
+    try {
+        let packet = message.packet(generation, window)?
+        let _ = c.receive(packet)?
+    } catch {
+        protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked => return false
+        sys.Failed { .. } => return false
+    }
+    true
+}
+
+test "the consumer must open with a capture handshake for this generation" {
+    let c = Consumer.new(7, protocol.CAP_CAPTURE)
+    assert !accepts(mut c, .Resume, 7, 1)
+    assert !accepts(mut c, .Hello { capabilities: protocol.CAP_CAPTURE }, 8, 0)
+    assert !accepts(mut c, .Hello { capabilities: 0 }, 7, 0)
+    assert !accepts(mut c, .Hello { capabilities: protocol.CAP_CAPTURE | protocol.CAP_INPUT }, 7, 0)
+    assert accepts(mut c, .Hello { capabilities: protocol.CAP_CAPTURE }, 7, 0)
+}
+
+test "input and resize need their capability and an unpaused stream" {
+    let all = protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_RESIZE
+    let release = protocol.Message.Input(.ReleaseAll)
+    let c = Consumer.new(7, all)
+    assert accepts(mut c, .Hello { capabilities: all }, 7, 0)
+    assert accepts(mut c, .Resize { width: 10, height: 10 }, 7, 1)
+    assert accepts(mut c, .Input(.Motion { x: 1, y: 1 }), 7, 1)
+    assert !accepts(mut c, .Pause, 7, 2)
+    assert accepts(mut c, .Pause, 7, 1)
+    assert c.paused
+    assert accepts(mut c, release, 7, 1)
+    assert !accepts(mut c, .Input(.Motion { x: 1, y: 1 }), 7, 1)
+    assert !accepts(mut c, .Resize { width: 10, height: 10 }, 7, 1)
+    assert accepts(mut c, .Resume, 7, 1)
+    assert !c.paused
+}
+
+priv fn bytes(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    move out
+}
+
+test "only the newest queued update survives a slow consumer" {
+    let o = Outbox.new(bytes("hello"))
+    assert o.next().len() == 5
+    o.advance(2)
+    o.publish(bytes("old"))
+    o.publish(bytes("newest"))
+    assert o.next().len() == 3
+    o.advance(3)
+    assert o.pending()
+    assert o.next().len() == 6
+    o.advance(6)
+    assert !o.pending()
+}
+
+test "titles stay within the wire limit on character boundaries" {
+    assert bounded_title("fixture") == "fixture"
+    assert bounded_title(std.text.repeat("x", protocol.MAX_TEXT + 10)).len() == protocol.MAX_TEXT
+    let bounded = bounded_title(std.text.repeat("窓", protocol.MAX_TEXT))
+    assert bounded.len() <= protocol.MAX_TEXT && bounded.len() % 3 == 0
+}
+
+test "pause drops a frame that has not started" {
+    let out = Outbox.new(std.bytes.Bytes.new())
+    out.publish_frame(std.bytes.Bytes.zeroed(8))
+    // Taken up, with nothing written yet.
+    assert out.next().len() == 8
+    out.discard_frames()
+    assert !out.pending()
+    out.publish_frame(std.bytes.Bytes.zeroed(8))
+    out.discard_frames()
+    assert !out.pending()
+}

@@ -1,0 +1,14 @@
+Package {
+    name: "agent"
+    version: "0.1.0"
+    entry: "agent.main"
+    deps: [
+        // The bridge wire protocol is shared with x11-bridge. package.lock
+        // records the content hash, so a changed dependency fails the build.
+        Dep { name: "protocol", source: .Git { url: "https://github.com/omsubsys/x11-bridge", rev: "89a92f92cbf4e641b7b0dde01f8f6d8f1d44caad", path: "src/protocol" } }
+    ]
+    ffi: Ffi {
+        symbols: ["wb_*"]
+        common: Link { c_sources: ["shim.c"] }
+    }
+}

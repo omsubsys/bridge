@@ -1,0 +1,206 @@
+namespace agent
+
+const USAGE: str = "usage: wayland-bridge-agent --wayland-display DISPLAY --instance SIGNATURE [--window ID [--pid PID] [--allow-input]]"
+
+priv fn refused(reason: str) -> sys.Failed {
+    sys.Failed { reason: reason.clone() }
+}
+
+/// A window identity, decimal or `0x` hex, with the previous agent's wording.
+priv fn parse_window(text: str) -> u32 fails { sys.Failed } {
+    let bytes = std.bytes.of_str(text)
+    let hex = text.starts_with("0x")
+    let digits = bytes.view_of()[if hex { 2 } else { 0 }..]
+    if digits.len() == 0 {
+        fail refused("cannot parse integer from empty string")
+    }
+    let at: u64 = if digits[0] == '+' && digits.len() > 1 { 1 } else { 0 }
+    let radix: u64 = if hex { 16 } else { 10 }
+    let value: u64 = 0
+    for c in digits[at..] {
+        let digit: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10
+        } else {
+            16
+        }
+        if digit >= radix {
+            fail refused("invalid digit found in string")
+        }
+        value = value * radix + digit
+        if value > 0xffffffff {
+            fail refused("number too large to fit in target type")
+        }
+    }
+    if value == 0 {
+        fail refused("invalid window id")
+    }
+    value.to_u32()
+}
+
+/// A process id: decimal, positive and no more than a `pid_t` holds.
+priv fn parse_pid(text: str) -> i64 fails { sys.Failed } {
+    let bytes = std.bytes.of_str(text)
+    let value: u64 = 0
+    for c in bytes.view_of() {
+        if c < '0' || c > '9' {
+            fail refused("invalid process id")
+        }
+        value = value * 10 + (c - '0').to_u64()
+        if value > 0x7fffffff {
+            fail refused("invalid process id")
+        }
+    }
+    if value == 0 {
+        fail refused("invalid process id")
+    }
+    value.to_i64()
+}
+
+priv struct Options {
+    display: str
+    instance: str
+    window: Option<u32>
+    pid: Option<i64>
+    allow_input: bool
+}
+
+priv fn parse_options(args: Vec<str>) -> Options fails { sys.Failed } {
+    let display: Option<str> = .None
+    let instance: Option<str> = .None
+    let window: Option<u32> = .None
+    let pid: Option<i64> = .None
+    let allow_input = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let valued = i + 1 < args.len()
+        if arg == "--wayland-display" && display.is_none() && valued {
+            i += 1
+            display = .Some(args[i].clone())
+        } else if arg == "--instance" && instance.is_none() && valued {
+            i += 1
+            instance = .Some(args[i].clone())
+        } else if arg == "--window" && window.is_none() && valued {
+            i += 1
+            window = .Some(parse_window(args[i])?)
+        } else if arg == "--pid" && pid.is_none() && valued {
+            i += 1
+            pid = .Some(parse_pid(args[i])?)
+        } else if arg == "--allow-input" && !allow_input {
+            allow_input = true
+        } else {
+            fail refused(USAGE)
+        }
+        i += 1
+    }
+    let .Some(display) = display else {
+        fail refused("explicit --wayland-display required")
+    }
+    let .Some(instance) = instance else {
+        fail refused("explicit --instance (HYPRLAND_INSTANCE_SIGNATURE) required")
+    }
+    if display.is_empty() || ((allow_input || pid.is_some()) && window.is_none()) {
+        fail refused("invalid agent options")
+    }
+    Options { display: display.clone(), instance: instance.clone(), window: window, pid: pid, allow_input: allow_input }
+}
+
+/// A fresh random transport identity, never zero.
+priv fn new_generation() -> u64 needs { sys.Shim, std.sys.Random } fails { sys.Failed } {
+    let nonce = std.sys.Random.bytes(8) catch {
+        std.os.Errno { code } => fail sys.os_error(code)
+    }
+    std.num.max(std.bytes.load_u64_le(nonce.view_of(), 0), 1)
+}
+
+/// One Hello, then a Window per listed client in address order.
+priv fn catalogue(clients: Vec<hypr.Client>, generation: u64) -> std.bytes.Bytes fails { sys.Failed } {
+    let order = Vec.new<(u64, u64)>()
+    for i in 0..clients.len() {
+        order.push((clients[i].number() ?? std.u64.MAX, i))
+    }
+    order.sort()
+    let out = std.bytes.Bytes.new()
+    transport.encode(generation, 0, .Hello { capabilities: 0 }, mut out)?
+    let seen = Vec.new<u32>()
+    for entry in order {
+        let index = entry.1
+        if !clients[index].is_listed() { continue }
+        let id = try { Option.Some(clients[index].id()?) } catch {
+            sys.Failed { .. } => .None
+        }
+        let .Some(id) = id else { continue }
+        if seen.contains(id) { continue }
+        seen.push(id)
+        let message = protocol.Message.Window {
+            width: transport.side(clients[index].pixel_width()?)?
+            height: transport.side(clients[index].pixel_height()?)?
+            title: transport.bounded_title(clients[index].title.clone())
+        }
+        transport.encode(generation, id.to_u64(), message, mut out)?
+    }
+    move out
+}
+
+priv fn write_stdout(data: [u8]) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        let written = std.os.Libc.write(1, data[sent..]) catch {
+            std.os.Errno { code } => {
+                if code == sys.EINTR { continue }
+                fail sys.os_error(code)
+            }
+        }
+        sent += written.to_u64()
+    }
+}
+
+/// Returns the number of the signal to die by, after cleanup.
+priv fn work() -> Option<i32> needs { sys.Shim, std.sys.Host, std.os.Libc } fails { sys.Failed } {
+    // A vanished consumer must surface as a write error, so cleanup still runs.
+    std.sys.Process.ignore_sigpipe()
+    let options = parse_options(std.os.args())?
+    let runtime_dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if !runtime_dir.starts_with("/") {
+        fail refused("absolute XDG_RUNTIME_DIR required")
+    }
+    let hyprland = hypr.Hyprland.new(options.instance, runtime_dir)?
+    let generation = new_generation()?
+    if options.window is .Some(window) {
+        let .Some(target) = hyprland.window(window)? else {
+            fail refused("selected Hyprland window was not found")
+        }
+        if options.pid is .Some(pid) {
+            target.check_owner(pid)?
+        }
+        let display = if options.display.starts_with("/") {
+            options.display.clone()
+        } else {
+            std.path.join(runtime_dir, options.display)
+        }
+        return stream.run(display, hyprland, target, options.pid, generation, options.allow_input)?
+    }
+    let out = catalogue(hyprland.clients()?, generation)?
+    write_stdout(out.view_of())?
+    .None
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, sys.Shim } {
+        try {
+            if work()? is .Some(signal) {
+                sys.Shim.wb_raise(signal)
+            }
+            0
+        } catch {
+            sys.Failed { reason } => {
+                std.sys.Stdio.eprintln("wayland-bridge-agent: $reason")
+                1
+            }
+        }
+    }
+}

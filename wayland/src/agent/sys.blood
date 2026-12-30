@@ -1,0 +1,98 @@
+namespace sys
+
+/// Why the agent stops. `reason` is the diagnostic written to stderr.
+pub struct Failed {
+    pub reason: str
+}
+
+pub extern service Shim {
+    fn wb_send(sock: i32, data: [u8], fd: i32) -> i64 = "wb_send";
+    fn wb_shm(size: u64) -> i32 = "wb_shm";
+    fn wb_write_shm(fd: i32, data: [u8]) -> i32 = "wb_write_shm";
+    fn wb_ignored(signal_number: i32) -> i32 = "wb_ignored";
+    fn wb_raise(signal_number: i32) = "wb_raise";
+    fn wb_strerror(code: i32, mut out: [u8]) -> u64 = "wb_strerror";
+}
+
+/// The other end must accept each message within this long.
+const SEND_NS: u64 = 2000000000
+
+pub const EINTR: i32 = 4
+pub const POLLIN: i16 = 1
+pub const POLLOUT: i16 = 4
+pub const SHUT_WR: i32 = 1
+
+/// Linux and macOS disagree on EAGAIN.
+pub fn would_block(code: i32) -> bool {
+    code == 11 || code == 35
+}
+
+/// An operating system error, worded as the previous agent worded it.
+pub fn os_error(code: i32) -> Failed needs { Shim } {
+    let text = std.bytes.Bytes.zeroed(160)
+    let n = Shim.wb_strerror(code, mut text.slice_mut(0, 160))
+    let message = std.text.from_utf8_lossy(text.view_range(0, n))
+    Failed { reason: "$message (os error $code)" }
+}
+
+pub fn connect_unix(path: str) -> i32 needs { Shim, std.os.Libc } fails { Failed } {
+    if std.bytes.of_str(path).len() > 107 {
+        fail Failed { reason: "path must be shorter than SUN_LEN" }
+    }
+    let socket = std.os.unix_connect(path) catch {
+        std.os.Errno { code } => fail os_error(code)
+    }
+    std.os.into_raw(socket)
+}
+
+pub fn close(fd: i32) needs { std.os.Libc } {
+    if fd >= 0 {
+        std.os.close_quiet(move std.os.from_raw(fd))
+    }
+}
+
+/// Send everything, attaching `fd` unless it is negative. A peer that stops
+/// reading is an error, so that it cannot hold the agent.
+pub fn send_all(sock: i32, data: [u8], fd: i32) needs { Shim, std.os.Libc, std.sys.Clock } fails { Failed } {
+    let sent: u64 = 0
+    let attach = fd
+    let deadline = std.sys.Clock.now() + SEND_NS
+    while sent < data.len() {
+        let n = Shim.wb_send(sock, data[sent..], attach)
+        if n < 0i64 {
+            let code = (0i64 - n).to_i32()
+            if !would_block(code) {
+                fail os_error(code)
+            }
+            if std.sys.Clock.now() >= deadline {
+                fail Failed { reason: "Wayland compositor stopped reading" }
+            }
+            let _ = poll([sock], [POLLOUT], 5)?
+            continue
+        }
+        sent += n.to_u64()
+        attach = -1
+    }
+}
+
+/// Wait for any of the descriptors, up to `timeout_ms`. Returns the ready set as
+/// a bit mask in the order given. An interrupted wait reports nothing ready.
+pub fn poll(fds: [i32], events: [i16], timeout_ms: i32) -> u64 needs { Shim, std.os.Libc } fails { Failed } {
+    let batch = std.os.poll_batch(-1, 0)
+    for i in 0..fds.len() {
+        batch.items[i] = std.os.PollFd { fd: fds[i], events: events[i], revents: 0 }
+    }
+    let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(fds.len()), timeout_ms) catch {
+        std.os.Errno { code } => {
+            if code == EINTR { return 0 }
+            fail os_error(code)
+        }
+    }
+    let ready: u64 = 0
+    for i in 0..fds.len() {
+        if batch.items[i].revents != 0 {
+            ready |= 1u64 << i
+        }
+    }
+    ready
+}

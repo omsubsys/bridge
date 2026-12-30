@@ -1,0 +1,49 @@
+namespace keymap
+
+/// XKB modifier masks: Shift=1, Lock=2, Control=4, Mod1=8, Mod2=16, Mod3=32,
+/// Mod4=64, Mod5=128.
+pub const SHIFT_MASK: u32 = 1
+pub const LOCK_MASK: u32 = 2
+pub const CONTROL_MASK: u32 = 4
+pub const ALT_MASK: u32 = 8
+pub const SUPER_MASK: u32 = 64
+
+/// The evdev code whose level-zero symbol is `keysym`.
+pub fn keycode(keysym: u32) -> Option<u32> {
+    let low: u64 = 0
+    let high = KEYSYMS.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if KEYSYMS[middle] == keysym {
+            return .Some(CODES[middle])
+        }
+        if KEYSYMS[middle] < keysym {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    .None
+}
+
+/// The modifier bit a keysym holds down while pressed.
+pub fn depressed_mask(keysym: u32) -> u32 {
+    match keysym {
+        0xffe1 | 0xffe2 => SHIFT_MASK
+        0xffe3 | 0xffe4 => CONTROL_MASK
+        0xffe9 | 0xffea => ALT_MASK
+        0xffe7 | 0xffe8 | 0xffeb | 0xffec => SUPER_MASK
+        0xffed | 0xffee => 0x20
+        _ => 0
+    }
+}
+
+/// The modifier bit a lock key toggles.
+pub fn locked_mask(keysym: u32) -> u32 {
+    match keysym {
+        0xffe5 => LOCK_MASK
+        0xff7f => 16
+        0xff14 => 32
+        _ => 0
+    }
+}

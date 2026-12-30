@@ -1,0 +1,735 @@
+namespace hypr
+
+/// Hyprland must answer each read and write of a request within this long.
+const TIMEOUT_MS: i32 = 2000
+const MAX_RESPONSE: u64 = 4194304
+/// Longer event lines are dropped.
+const MAX_EVENT: u64 = 1048576
+
+@derive(std.Default)
+pub struct Client {
+    pub address: str
+    pub mapped: bool
+    pub hidden: bool
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+    pub title: str
+    /// The monitor's id, or -1 when the list does not say.
+    pub monitor: i64
+    pub floating: bool
+    pub pinned: bool
+    pub accepts_input: bool
+    /// 0, or the fullscreen mode: maximized or covering the whole monitor.
+    pub fullscreen: i64
+    pub over_fullscreen: bool
+    /// The workspace's name, or empty when the list does not say.
+    pub workspace: str
+    /// How many windows are in its group, or 0.
+    pub grouped: i64
+    /// The height of its group bar, or 0.
+    pub bar: i64
+    /// How far outside it a press resizes it, or 0.
+    pub grab: i64
+    /// The process that owns it, or 0 when the list does not say.
+    pub pid: i64
+    /// A bridge agent took it out of the tiling.
+    pub tagged: bool
+}
+
+/// Set on a window the agent floats, so that agents can tell them apart from
+/// windows that float by themselves.
+pub const FLOATED_TAG: str = "wayland-bridge-floated"
+
+/// The group bar's height with Hyprland's default settings.
+const GROUP_BAR: i64 = 21
+
+priv fn hex_value(text: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    let value = std.bytes.parse_u64(bytes.view_of(), 16, mut at) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if at != bytes.len() { return .None }
+    .Some(value)
+}
+
+pub fn parse_address(text: str) -> u64 fails { sys.Failed } {
+    let trimmed = std.text.trim(text)
+    let start: u64 = if trimmed.starts_with("0x") || trimmed.starts_with("0X") { 2 } else { 0 }
+    let bytes = std.bytes.of_str(trimmed)
+    let digits = bytes.view_of()[start..]
+    let hex = digits.len() > 0
+    for b in digits {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+            hex = false
+        }
+    }
+    if !hex {
+        fail sys.Failed { reason: "invalid Hyprland window address" }
+    }
+    let rest = std.text.from_utf8_lossy(digits)
+    let .Some(address) = hex_value(rest) else {
+        fail sys.Failed { reason: "invalid Hyprland address" }
+    }
+    if address == 0 {
+        fail sys.Failed { reason: "zero Hyprland window address" }
+    }
+    address
+}
+
+/// The address as an integer, if it is a valid one.
+pub fn Client.number(c: Client) -> Option<u64> {
+    try { .Some(parse_address(c.address)?) } catch {
+        sys.Failed { .. } => .None
+    }
+}
+
+/// Protocol catalogue and `--window` identities are the low 32 bits of the
+/// address, the handle `capture_toplevel` takes.
+pub fn Client.id(c: Client) -> u32 fails { sys.Failed } {
+    let id = (parse_address(c.address)? & 0xffffffff).to_u32()
+    if id == 0 {
+        fail sys.Failed { reason: "zero window id" }
+    }
+    id
+}
+
+pub fn Client.pixel_width(c: Client) -> u32 fails { sys.Failed } {
+    if c.width <= 0i64 || c.width > 16384i64 {
+        fail sys.Failed { reason: "window width" }
+    }
+    c.width.to_u32()
+}
+
+pub fn Client.pixel_height(c: Client) -> u32 fails { sys.Failed } {
+    if c.height <= 0i64 || c.height > 16384i64 {
+        fail sys.Failed { reason: "window height" }
+    }
+    c.height.to_u32()
+}
+
+/// Refuse a window that the process `pid` does not own.
+pub fn Client.check_owner(c: Client, pid: i64) fails { sys.Failed } {
+    if c.pid != pid {
+        fail sys.Failed { reason: "selected Hyprland window belongs to another process" }
+    }
+}
+
+/// Mapped, visible and of a usable size.
+pub fn Client.is_listed(c: Client) -> bool {
+    c.mapped && !c.hidden && c.width > 0i64 && c.width <= 16384i64 && c.height > 0i64 && c.height <= 16384i64
+}
+
+priv fn malformed_list() -> sys.Failed {
+    sys.Failed { reason: "malformed Hyprland client list" }
+}
+
+priv fn flag(v: std.json.Value) -> bool fails { sys.Failed } {
+    let .Bool { value } = v else { fail malformed_list() }
+    value
+}
+
+priv fn text_value(v: std.json.Value) -> str fails { sys.Failed } {
+    let .Str { value } = v else { fail malformed_list() }
+    value.clone()
+}
+
+priv fn integer(v: std.json.Value) -> i64 fails { sys.Failed } {
+    let .Number { value } = v else { fail malformed_list() }
+    std.num.parse_i64(value.text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail malformed_list()
+    }
+}
+
+priv fn pair(v: std.json.Value) -> (i64, i64) fails { sys.Failed } {
+    let .List { items } = v else { fail malformed_list() }
+    if items.len() != 2 { fail malformed_list() }
+    (integer(items[0])?, integer(items[1])?)
+}
+
+priv fn client(v: std.json.Value) -> Client fails { sys.Failed } {
+    let .Object { keys, values } = v else { fail malformed_list() }
+    let c = Client {
+        address: "", mapped: false, hidden: false, x: 0, y: 0, width: 0, height: 0, title: "", monitor: -1
+        floating: false, pinned: false, accepts_input: true, fullscreen: 0, over_fullscreen: false, workspace: "", grouped: 0, bar: 0, grab: 0, pid: 0, tagged: false
+    }
+    // Each known field may appear once; other fields are ignored.
+    let seen: u32 = 0
+    for i in 0..keys.len() {
+        let bit: u32 = match keys[i] {
+            "address" => 1
+            "mapped" => 2
+            "hidden" => 4
+            "at" => 8
+            "size" => 16
+            "title" => 32
+            "monitor" => 64
+            "floating" => 128
+            "pinned" => 256
+            "acceptsInput" => 512
+            "fullscreen" => 1024
+            "allowedOverFullscreen" => 2048
+            "workspace" => 4096
+            "grouped" => 8192
+            "pid" => 16384
+            "tags" => 32768
+            _ => 0
+        }
+        if bit == 0 { continue }
+        if (seen & bit) != 0 { fail malformed_list() }
+        seen |= bit
+        if bit == 1 {
+            c.address = text_value(values[i])?
+        } else if bit == 2 {
+            c.mapped = flag(values[i])?
+        } else if bit == 4 {
+            c.hidden = flag(values[i])?
+        } else if bit == 8 {
+            let (x, y) = pair(values[i])?
+            c.x = x
+            c.y = y
+        } else if bit == 16 {
+            let (width, height) = pair(values[i])?
+            c.width = width
+            c.height = height
+        } else if bit == 32 {
+            c.title = text_value(values[i])?
+        } else if bit == 64 {
+            c.monitor = integer(values[i])?
+        } else if bit == 128 {
+            c.floating = flag(values[i])?
+        } else if bit == 256 {
+            c.pinned = flag(values[i])?
+        } else if bit == 512 {
+            c.accepts_input = flag(values[i])?
+        } else if bit == 1024 {
+            // Older Hyprland says true or false.
+            c.fullscreen = if values[i] is .Bool { .. } { if flag(values[i])? { 2 } else { 0 } } else { integer(values[i])? }
+        } else if bit == 2048 {
+            c.over_fullscreen = flag(values[i])?
+        } else if bit == 4096 {
+            c.workspace = member_text(values[i], "name")
+        } else if bit == 16384 {
+            c.pid = integer(values[i])?
+        } else if bit == 32768 {
+            let .List { items } = values[i] else { continue }
+            for k in 0..items.len() {
+                if items[k] is .Str { value } {
+                    if value == FLOATED_TAG { c.tagged = true }
+                }
+            }
+        } else if values[i] is .List { items } {
+            c.grouped = items.len().to_i64()
+            if c.grouped > 0i64 { c.bar = GROUP_BAR }
+        }
+    }
+    if (seen & 1) == 0 { fail malformed_list() }
+    move c
+}
+
+pub fn parse_clients(response: [u8]) -> Vec<Client> fails { sys.Failed } {
+    let value = std.json.decode_value_bytes(response, 128) catch {
+        std.json.Bad { .. } => fail malformed_list()
+    }
+    let .List { items } = value else { fail malformed_list() }
+    let clients = Vec.new<Client>()
+    for i in 0..items.len() {
+        clients.push(client(items[i])?)
+    }
+    move clients
+}
+
+pub fn parse_active(response: [u8]) -> Option<u64> fails { sys.Failed } {
+    let value = std.json.decode_value_bytes(response, 128) catch {
+        std.json.Bad { .. } => fail sys.Failed { reason: "malformed active window" }
+    }
+    let .Object { keys, values } = value else { return .None }
+    for i in 0..keys.len() {
+        if keys[i] == "address" {
+            let .Str { value: address } = values[i] else { return .None }
+            if std.text.trim(address).is_empty() { return .None }
+            return .Some(parse_address(address)?)
+        }
+    }
+    .None
+}
+
+pub struct Hyprland {
+    priv socket: str
+    priv event_socket: str
+    /// Set once Hyprland answers a dispatch as its Lua parser does.
+    priv lua: bool
+}
+
+pub fn Hyprland.new(instance: str, runtime_dir: str) -> Hyprland fails { sys.Failed } {
+    if instance.is_empty() || instance.contains("/") || instance == "." || instance == ".." || instance.contains("\0") {
+        fail sys.Failed { reason: "invalid Hyprland instance signature" }
+    }
+    if !runtime_dir.starts_with("/") {
+        fail sys.Failed { reason: "runtime directory must be absolute" }
+    }
+    let base = std.path.join(std.path.join(runtime_dir, "hypr"), instance)
+    Hyprland { socket: std.path.join(base, ".socket.sock"), event_socket: std.path.join(base, ".socket2.sock"), lua: false }
+}
+
+priv fn await_ready(fd: i32, events: i16) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let deadline = std.sys.Clock.now() + TIMEOUT_MS.to_u64() * 1000000
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail sys.Failed { reason: "Hyprland did not answer in time" }
+        }
+        if sys.poll([fd], [events], ((deadline - now) / 1000000 + 1).to_i32())? != 0 {
+            return
+        }
+    }
+}
+
+priv fn exchange(fd: i32, command: str) -> std.bytes.Bytes needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let sent: u64 = 0
+    let bytes = std.bytes.of_str(command)
+    while sent < bytes.len() {
+        await_ready(fd, sys.POLLOUT)?
+        let n = sys.Shim.wb_send(fd, bytes.view_of()[sent..], -1)
+        if n < 0i64 {
+            let code = (0i64 - n).to_i32()
+            if sys.would_block(code) { continue }
+            fail sys.os_error(code)
+        }
+        sent += n.to_u64()
+    }
+    let _ = std.os.Libc.shutdown(fd, sys.SHUT_WR) catch {
+        std.os.Errno { code } => fail sys.os_error(code)
+    }
+    let response = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.zeroed(65536)
+    while response.len() < MAX_RESPONSE {
+        await_ready(fd, sys.POLLIN)?
+        let room = scratch.slice_mut(0, std.num.min(65536, MAX_RESPONSE - response.len()))
+        let n = std.os.Libc.read(fd, mut room) catch {
+            std.os.Errno { code } => {
+                if code == sys.EINTR || sys.would_block(code) { continue }
+                fail sys.os_error(code)
+            }
+        }
+        if n == 0i64 { break }
+        response.push_bytes(scratch.view_range(0, n.to_u64()))
+    }
+    move response
+}
+
+priv fn Hyprland.request(h: Hyprland, command: str) -> std.bytes.Bytes needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let fd = sys.connect_unix(h.socket)?
+    defer sys.close(fd)
+    let response = exchange(fd, command)?
+    std.bytes.validate_utf8(response.view_of()) catch {
+        std.Malformed { .. } => fail sys.Failed { reason: "stream did not contain valid UTF-8" }
+    }
+    move response
+}
+
+pub fn Hyprland.clients(h: Hyprland) -> Vec<Client> needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let response = h.request("j/clients")?
+    parse_clients(response.view_of())?
+}
+
+/// Where the client with this window identity is in `clients`. Two clients
+/// sharing it is an error.
+pub fn index_of(clients: Vec<Client>, id: u32) -> Option<u64> fails { sys.Failed } {
+    let found: Option<u64> = .None
+    for i in 0..clients.len() {
+        if clients[i].number() is .Some(address) && (address & 0xffffffff) == id.to_u64() {
+            if found.is_some() {
+                fail sys.Failed { reason: "ambiguous Hyprland window id" }
+            }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+pub fn Hyprland.window(h: Hyprland, id: u32) -> Option<Client> needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let clients = h.clients()?
+    let .Some(index) = index_of(clients, id)? else { return .None }
+    try { Option.Some(std.Vec.take(mut clients, index)?) } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+/// What is asked for together, so that one reply describes one moment.
+const SCENE: str = "[[BATCH]]j/activewindow;j/clients;j/monitors;j/layers;j/cursorpos;j/getoption input:follow_mouse;j/getoption group:groupbar:height;j/getoption group:groupbar:indicator_height;j/getoption group:groupbar:indicator_gap;j/getoption group:groupbar:gaps_out;j/getoption group:groupbar:stacked;j/getoption general:resize_on_border;j/getoption general:border_size;j/getoption general:extend_border_grab_area"
+
+/// Everything that decides where the pointer's input goes.
+pub struct Scene {
+    pub clients: Vec<Client>
+    pub monitors: Vec<Monitor>
+    pub layers: Vec<Area>
+    pub active: Option<u64>
+    /// Whether Hyprland moves pointer focus to an unfocused window under the
+    /// pointer. With `input:follow_mouse` 0 it stays where it was.
+    pub follows: bool
+    /// The pointer's desktop position, if Hyprland told.
+    pub pointer: Option<(i64, i64)>
+}
+
+/// Where each of the JSON objects and arrays in a batch reply is. Anything else,
+/// such as an error, runs to the next blank lines.
+pub fn split_batch(reply: [u8]) -> Vec<(u64, u64)> {
+    let parts = Vec.new<(u64, u64)>()
+    let at: u64 = 0
+    let length = reply.len()
+    while true {
+        while at < length && (reply[at] == ' ' || reply[at] == '\n' || reply[at] == '\r' || reply[at] == '\t') { at += 1 }
+        if at >= length { break }
+        let start = at
+        if reply[at] == '{' || reply[at] == '[' {
+            let depth: u64 = 0
+            let quoted = false
+            while at < length {
+                let b = reply[at]
+                at += 1
+                if quoted {
+                    if b == '\\' { at += 1 } else if b == '"' { quoted = false }
+                } else if b == '"' {
+                    quoted = true
+                } else if b == '{' || b == '[' {
+                    depth += 1
+                } else if b == '}' || b == ']' {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+            }
+        } else {
+            while at < length && !(at + 2 < length && reply[at] == '\n' && reply[at + 1] == '\n' && reply[at + 2] == '\n') { at += 1 }
+        }
+        parts.push((start, std.num.min(at, length)))
+    }
+    move parts
+}
+
+/// A `j/getoption` reply's integer or boolean value.
+priv fn option_value(reply: [u8], otherwise: i64) -> i64 {
+    let value = std.json.decode_value_bytes(reply, 128) catch {
+        std.json.Bad { .. } => return otherwise
+    }
+    let .Object { keys, values } = value else { return otherwise }
+    for i in 0..keys.len() {
+        if keys[i] == "bool" && values[i] is .Bool { value: on } { return if on { 1 } else { 0 } }
+        if keys[i] == "int" && values[i] is .Number { value: number } {
+            return std.num.parse_i64(number.text) catch {
+                std.Malformed { .. } | std.Overflow { .. } => otherwise
+            }
+        }
+    }
+    otherwise
+}
+
+priv fn parse_pointer(reply: [u8]) -> Option<(i64, i64)> {
+    let value = std.json.decode_value_bytes(reply, 128) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let x = std.num.parse_i64(member_text(value, "x")) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    let y = std.num.parse_i64(member_text(value, "y")) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some((x, y))
+}
+
+pub fn parse_scene(reply: [u8]) -> Scene fails { sys.Failed } {
+    let parts = split_batch(reply)
+    if parts.len() != 14 {
+        fail sys.Failed { reason: "malformed Hyprland batch reply" }
+    }
+    let (active_at, active_end) = parts[0]
+    let (clients_at, clients_end) = parts[1]
+    let (monitors_at, monitors_end) = parts[2]
+    let (layers_at, layers_end) = parts[3]
+    let (pointer_at, pointer_end) = parts[4]
+    let settings = Vec.new<i64>()
+    // The defaults of follow_mouse and of the group bar's settings. A border
+    // setting that cannot be read is taken to be the widest usual one.
+    let defaults = [1i64, 14, 3, 0, 2, 0, 1, 2, 15]
+    for i in 0..9u64 {
+        let (start, end) = parts[5 + i]
+        settings.push(option_value(reply[start..end], defaults[i]))
+    }
+    let clients = parse_clients(reply[clients_at..clients_end])?
+    let bar = settings[2] + settings[3] + 2 * settings[4] + settings[1]
+    // With resize_on_border, a press this far outside a window resizes it.
+    let reach = settings[7] + settings[8]
+    let grab: i64 = if settings[6] != 0i64 && reach > 0i64 && reach < 1000i64 { reach } else { 0 }
+    for i in 0..clients.len() {
+        clients[i].grab = grab
+        if clients[i].grouped > 0i64 && bar >= 0i64 && bar < 1000i64 {
+            let rows: i64 = if settings[5] != 0i64 { std.num.min(clients[i].grouped, 100) } else { 1 }
+            clients[i].bar = bar * rows
+        }
+    }
+    let monitors = parse_monitors(reply[monitors_at..monitors_end])
+    let layers = parse_layers(reply[layers_at..layers_end], monitors, clients)
+    Scene {
+        active: parse_active(reply[active_at..active_end])?
+        follows: settings[0] != 0i64
+        pointer: parse_pointer(reply[pointer_at..pointer_end])
+        clients: move clients
+        monitors: move monitors
+        layers: move layers
+    }
+}
+
+pub fn Hyprland.scene(h: Hyprland) -> Scene needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let response = h.request(SCENE)?
+    parse_scene(response.view_of())?
+}
+
+pub fn Hyprland.active_address(h: Hyprland) -> Option<u64> needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let response = h.request("j/activewindow")?
+    parse_active(response.view_of())?
+}
+
+/// Run a dispatcher. Hyprland 0.55 and later read `dispatch` as Lua, and older
+/// versions as `name arguments`; the first Lua refusal switches to Lua for good.
+priv fn Hyprland.dispatch(mut h: Hyprland, plain: str, lua: str) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    while true {
+        let command = if h.lua { lua } else { plain }
+        let response = h.request("dispatch $command")?
+        let text = std.text.from_utf8_lossy(response.view_of())
+        let answer = std.text.trim(text)
+        if answer == "ok" { return }
+        if !h.lua && answer.contains("hl.dispatch") {
+            h.lua = true
+            continue
+        }
+        if answer.is_empty() {
+            fail sys.Failed { reason: "Hyprland rejected dispatch" }
+        }
+        fail sys.Failed { reason: "Hyprland dispatch failed: $answer" }
+    }
+}
+
+pub fn canonical_address(address: u64) -> str {
+    let digits = Vec.new<u8>()
+    let rest = address
+    while true {
+        digits.push(std.enc.hex_digit_lower(rest & 0xf))
+        rest >>= 4
+        if rest == 0 { break }
+    }
+    digits.reverse()
+    let text = std.text.from_utf8_lossy(digits.view_of())
+    "0x$text"
+}
+
+pub fn Hyprland.focus_window(mut h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch("focuswindow address:$target", "hl.dsp.focus({window = 'address:$target'})")?
+}
+
+pub fn Hyprland.move_cursor(mut h: Hyprland, x: i64, y: i64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    h.dispatch("movecursor $x $y", "hl.dsp.cursor.move({x = $x, y = $y})")?
+}
+
+/// Take a window out of the tiling, so it can be given a size.
+pub fn Hyprland.float_window(mut h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch("setfloating address:$target", "hl.dsp.window.float({window = 'address:$target', action = 'on'})")?
+}
+
+/// Put a window back into the tiling.
+pub fn Hyprland.tile_window(mut h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch("settiled address:$target", "hl.dsp.window.float({window = 'address:$target', action = 'off'})")?
+}
+
+/// Mark a window as floated by an agent.
+pub fn Hyprland.tag_window(mut h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch("tagwindow +$FLOATED_TAG address:$target", "hl.dsp.window.tag({window = 'address:$target', tag = '+$FLOATED_TAG'})")?
+}
+
+/// Take the mark off again.
+pub fn Hyprland.untag_window(mut h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch("tagwindow -$FLOATED_TAG address:$target", "hl.dsp.window.tag({window = 'address:$target', tag = '-$FLOATED_TAG'})")?
+}
+
+/// Put a floating window above the other floating windows.
+pub fn Hyprland.raise_window(mut h: Hyprland, address: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch("alterzorder top,address:$target", "hl.dsp.window.alter_zorder({window = 'address:$target', mode = 'top'})")?
+}
+
+/// Put a floating window's top left corner at a desktop position.
+pub fn Hyprland.place_window(mut h: Hyprland, address: u64, x: i64, y: i64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch(
+        "movewindowpixel exact $x $y,address:$target",
+        "hl.dsp.window.move({x = $x, y = $y, relative = false, window = 'address:$target'})",
+    )?
+}
+
+/// Resize to a size in logical pixels.
+pub fn Hyprland.resize_window(mut h: Hyprland, address: u64, width: u64, height: u64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let target = canonical_address(address)
+    h.dispatch(
+        "resizewindowpixel exact $width $height,address:$target",
+        "hl.dsp.window.resize({x = $width, y = $height, relative = false, window = 'address:$target'})",
+    )?
+}
+
+/// The scale of the client's monitor in percent. Frames are in physical pixels
+/// and everything Hyprland takes is logical. 100 when it cannot be told.
+pub fn Hyprland.scale_percent(h: Hyprland, c: Client) -> u64 needs { sys.Shim, std.os.Libc, std.sys.Clock } {
+    if c.monitor < 0i64 { return 100 }
+    try {
+        let response = h.request("j/monitors")?
+        parse_scale_percent(response.view_of(), c.monitor)
+    } catch {
+        sys.Failed { .. } => 100
+    }
+}
+
+pub fn parse_scale_percent(response: [u8], monitor: i64) -> u64 {
+    let value = std.json.decode_value_bytes(response, 128) catch {
+        std.json.Bad { .. } => return 100
+    }
+    let .List { items } = value else { return 100 }
+    for i in 0..items.len() {
+        let .Object { keys, values } = items[i] else { continue }
+        let found = false
+        let percent: u64 = 100
+        for k in 0..keys.len() {
+            let .Number { value: number } = values[k] else { continue }
+            if keys[k] == "id" {
+                found = number.text == std.text.show(monitor)
+            } else if keys[k] == "scale" {
+                let scale = std.num.parse_f64(number.text) catch {
+                    std.Malformed { .. } => 1.0
+                }
+                if scale >= 0.25 && scale <= 8.0 {
+                    percent = (scale * 100.0 + 0.5).to_u64()
+                }
+            }
+        }
+        if found { return percent }
+    }
+    100
+}
+
+/// Where pixel `pixel` of a frame `frame` wide falls in a window `size`
+/// logical pixels wide.
+pub fn logical(pixel: u32, size: u64, frame: u32) -> u64 {
+    pixel.to_u64() * size / frame.to_u64()
+}
+
+/// A frame size in the logical pixels Hyprland takes, at a monitor scale given
+/// in percent. Scales are multiples of 1/120, which Hyprland reports rounded.
+pub fn unscaled(pixels: u32, percent: u64) -> u64 {
+    let steps = (percent * 6 + 2) / 5
+    (pixels.to_u64() * 120 + steps / 2) / steps
+}
+
+pub enum Event {
+    Closed(u64)
+    Title { address: u64, title: str }
+}
+
+pub fn parse_event(line: str) -> Option<Event> {
+    let split = line.find(">>") catch {
+        std.NotFound { .. } => return .None
+    }
+    let kind = line[0..split]
+    let data = line[split + 2..]
+    if kind == "closewindow" {
+        return try { .Some(.Closed(parse_address(data)?)) } catch {
+            sys.Failed { .. } => .None
+        }
+    }
+    // Real Hyprland puts the title in `windowtitlev2`; its `windowtitle` has none.
+    if kind == "windowtitle" || kind == "windowtitlev2" {
+        let comma = data.find(",") catch {
+            std.NotFound { .. } => return .None
+        }
+        return try {
+            .Some(.Title { address: parse_address(data[0..comma])?, title: data[comma + 1..].clone() })
+        } catch {
+            sys.Failed { .. } => .None
+        }
+    }
+    .None
+}
+
+/// The event socket, split into lines. Losing it only stops title updates and
+/// prompt close notices.
+pub struct Events {
+    priv fd: i32
+    priv buffer: std.bytes.Bytes
+    priv overlong: bool
+}
+
+pub fn Events.closed() -> Events {
+    Events { fd: -1, buffer: std.bytes.Bytes.new(), overlong: false }
+}
+
+pub fn Hyprland.listen(h: Hyprland) -> Events needs { sys.Shim, std.os.Libc } {
+    let events = Events.closed()
+    try { events.fd = sys.connect_unix(h.event_socket)? } catch {
+        sys.Failed { .. } => return move events
+    }
+    move events
+}
+
+/// The descriptor to wait on, or -1 once the socket is gone.
+pub fn Events.fd(e: Events) -> i32 {
+    e.fd
+}
+
+pub fn Events.close(mut e: Events) needs { std.os.Libc } {
+    sys.close(e.fd)
+    e.fd = -1
+}
+
+/// Read whatever has arrived. Call only when the descriptor is readable.
+pub fn Events.read(mut e: Events, mut scratch: std.bytes.Bytes) -> Vec<Event> needs { std.os.Libc } {
+    let found = Vec.new<Event>()
+    if e.fd < 0 { return move found }
+    let room = scratch.slice_mut(0, 65536)
+    let n = std.os.Libc.read(e.fd, mut room) catch {
+        std.os.Errno { code } => {
+            if code != sys.EINTR && !sys.would_block(code) { e.close() }
+            return move found
+        }
+    }
+    if n == 0i64 {
+        e.close()
+        return move found
+    }
+    e.buffer.push_bytes(scratch.view_range(0, n.to_u64()))
+    let start: u64 = 0
+    let length = e.buffer.len()
+    while true {
+        let data = e.buffer.view_of()
+        let end = std.bytes.find_byte(data, start, length, '\n')
+        if end == length { break }
+        let stop = if end > start && data[end - 1] == '\r' { end - 1 } else { end }
+        if !e.overlong {
+            let line = data[start..stop]
+            let valid = (try std.bytes.validate_utf8(line)).is_ok()
+            if valid && parse_event(std.text.from_utf8_lossy(line)) is .Some(event) {
+                found.push(move event)
+            }
+        }
+        e.overlong = false
+        start = end + 1
+    }
+    e.buffer.consume(start)
+    if e.buffer.len() > MAX_EVENT {
+        e.buffer.clear()
+        e.overlong = true
+    }
+    move found
+}

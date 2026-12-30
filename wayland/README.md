@@ -1,0 +1,224 @@
+# wayland-bridge
+
+A Hyprland agent that streams one native Wayland window over stdin/stdout,
+written in [Blood](https://github.com/anomalyco/blood). No xpra dependency or
+wire compatibility. Native rendering and SSH profile management belong to the
+consumer.
+
+The v1 framing and message set are wire-compatible with `x11-bridge` protocol
+v1 (see [protocol.md](docs/protocol.md)). The protocol library, with catalogue
+reading, capability negotiation, validated events and separate read and control
+handles, is the Blood package `src/protocol` in
+[x11-bridge](https://github.com/omsubsys/x11-bridge). Consumers use that package;
+this repository depends on it too.
+
+`wayland-bridge-agent` targets **Hyprland** (the Wayland compositor used by
+Omarchy). It is the native-Wayland counterpart to `x11-bridge`:
+
+- Catalogue and window metadata come from Hyprland's IPC socket
+  (`$XDG_RUNTIME_DIR/hypr/<HYPRLAND_INSTANCE_SIGNATURE>/.socket.sock`).
+- Selected-window capture uses `hyprland_toplevel_export_v1` with `wl_shm`
+  buffers, converting XRGB8888/ARGB8888 pixels to opaque RGBA8 instead of the
+  X11 Composite path. Window identities are the low 32 bits of the Hyprland
+  window address, the same `handle` taken by `capture_toplevel`.
+- With `--allow-input`, input uses Hyprland's virtual keyboard and virtual
+  pointer protocols, with an embedded US `pc105` XKB keymap, and Hyprland IPC for
+  focus, cursor warp and resize. Both Lua and older `name arguments` dispatchers
+  are spoken.
+- Titles follow Hyprland's event socket while running; initial metadata comes
+  from the client list.
+
+This is a raw-pixel, per-window correctness milestone: full frames are requested
+at roughly 30 Hz and stale queued frames are replaced when the consumer is slow.
+It is not a compressed remote-desktop implementation and does not use portals,
+PipeWire, screen capture of the whole output, or a generic Wayland compositor
+backend.
+
+## Build and run
+
+Blood 0.0.23 and clang are required. The agent is one static Linux binary for
+x86-64 or ARM64; CI builds both and keeps them as workflow artifacts, and a `v*`
+tag publishes them as a release.
+
+```sh
+cd src
+blood pkg fetch
+blood test --release && blood check && blood lint
+BLOOD_CPU=generic blood build agent.main -o ../wayland-bridge-agent
+```
+
+That links against the host's C library. For the static binary that CI builds,
+and the mock tests against it, run `sh scripts/test-blood-e2e.sh` (Docker).
+
+The CLI requires the Wayland display socket and the Hyprland instance signature
+explicitly. `WAYLAND_DISPLAY` may be a socket name resolved under an absolute
+`XDG_RUNTIME_DIR`, or an absolute socket path. `HYPRLAND_INSTANCE_SIGNATURE`
+selects `$XDG_RUNTIME_DIR/hypr/<signature>/.{socket,socket2}.sock`.
+
+```sh
+# One-shot binary catalogue. Window ids are low 32-bit Hyprland addresses.
+./wayland-bridge-agent \
+  --wayland-display "$WAYLAND_DISPLAY" \
+  --instance "$HYPRLAND_INSTANCE_SIGNATURE" > catalogue.bin
+
+# Streaming consumer ... the consumer selects the window id (decimal or 0x hex).
+./wayland-bridge-agent \
+  --wayland-display "$WAYLAND_DISPLAY" \
+  --instance "$HYPRLAND_INSTANCE_SIGNATURE" \
+  --window "$WAYLAND_BRIDGE_WINDOW"
+```
+
+Add `--allow-input` to offer `CAP_INPUT` and `CAP_RESIZE`; capture is read-only
+by default. Diagnostics go to stderr, protocol data to stdout. The catalogue
+lists only mapped, non-hidden clients with valid dimensions and nonzero unique
+low-32-bit identities.
+
+Hyprland must expose `hyprland_toplevel_export_manager_v1` (protocol versions
+1-2) for capture; `--allow-input` additionally requires `zwp_virtual_keyboard_manager_v1`
+and `zwlr_virtual_pointer_manager_v1`. If `ecosystem:enforce_permissions` is
+enabled in a Hyprland build that gates screenshare protocols, allow the agent
+binary for screencopy. The README cannot replace checking your compositor's
+protocol/permission configuration; real Omarchy desktop acceptance remains
+separate from the mock fixture.
+
+## Transport contract
+
+See [protocol.md](docs/protocol.md) for framing and session rules. In streaming
+mode the agent sends `Hello` with a fresh random generation and window identity
+0. The consumer replies with `Hello` using that generation and a supported
+capability subset that includes capture. The selected window then has identity
+1 for that transport.
+
+Each update is `Window` metadata followed by a complete `Frame`. Consumer
+`Pause` stops capture, releases held input and discards locally queued frames;
+`Resume` requests fresh frames. When the window is unmapped or hidden the agent
+releases held input and emits `Pause`; a later visible capture resumes with a
+new `Window`/`Frame` pair. Destroy terminates the subscription. EOF ends the
+transport. Applications survive disconnect.
+
+Malformed messages, stale identities, unsupported directions and rejected
+input terminate the transport and release held input. Text is limited to 4096
+bytes; packets are limited to 32 MiB, consumer payloads to 1 MiB. Clipboard is
+not offered by this agent (the v1 protocol retains the wire message for
+compatibility with `x11-bridge`).
+
+## Input
+
+Pointer coordinates are pixels of the frame. The agent converts them to
+Hyprland's logical pixels by the ratio of the window's size to the frame's, so
+monitor scaling, fractional too, maps exactly. Pointer motion is warped to the
+desktop position through Hyprland only while the selected window is focused or
+a button is held; an unfocused click focuses the selected window first. Core
+buttons 1 through 5 are accepted (1 left, 2 middle, 3 right; 4/5 emit wheel
+axis events). Coordinates outside the frame are rejected.
+
+A scroll moves the pointer to its last position in the window without focusing
+it. A scroll or button press is dropped if something else would receive it
+there: another window, its group bar or its resize border, a panel, a workspace
+that is not shown, or the screen's edge for a window partly off it. With
+`input:follow_mouse = 0` a scroll also needs the window focused. When a pointer
+lock holds the cursor, input goes where the cursor is, if that is on the window
+and nothing covers it, and a scroll also needs the window focused. A press is
+dropped if something else moved the pointer while it was being placed. Wheel
+steps that queue up are checked once and sent together. A dropped input is
+reported on standard error, at most once a second.
+
+If the agent is killed or crashes with a key held, Hyprland keeps the key down
+and swallows the next press of it, once. To have Hyprland release such keys, set
+this, which applies to every virtual keyboard:
+
+```lua
+hl.config({input = {virtualkeyboard = {release_pressed_on_close = true}}})
+```
+
+The agent does not send a release ahead of each press to clear a stuck key:
+applications would not see it, but Hyprland runs release bindings for it, so a
+binding such as push-to-talk would fire twice.
+
+Hyprland has no query for what is under the pointer, so the agent works it out
+from the window, monitor and layer lists. Those do not say which layer surfaces
+let the pointer through, and shells such as Omarchy's keep large invisible ones
+mapped. So a layer surface counts as cover only inside the strips its monitor
+reserves for panels. **A click on a notification, dock icon, launcher or other
+popup outside those strips reaches it, not the window underneath**, as does one
+on a panel that reserves no space. Under a fullscreen window a panel that
+Hyprland hides takes nothing, but another surface that reaches into a reserved
+strip still counts there. Another window's menu that reaches over this one is
+not seen.
+
+Keyboard input accepts level-zero keysyms with explicit modifier key presses,
+matching `x11-bridge`. Keys are translated through the embedded US `pc105`
+keymap to evdev codes; modifier keys update the virtual keyboard modifier mask,
+and lock keys toggle their locked bit. A keysym with no level-zero keycode is
+dropped with a line on standard error, and nothing is held for it.
+Keyboard events are injected only while the selected window has Hyprland
+keyboard focus: pressing a key while unfocused releases held input. Focus loss,
+pause, hide/unmap, transport errors, transport EOF and `SIGHUP`, `SIGINT`,
+`SIGQUIT` or `SIGTERM` release keys and buttons held by this transport.
+`Input::ReleaseAll` releases them explicitly.
+
+Input is global desktop input from virtual devices. Physical input, compositor
+shortcuts, grabs by other applications, keyboard layout changes made after
+startup and compositor policies still affect delivery; the agent cannot detect
+or adopt physical keys already held outside the transport. `SIGKILL` or
+compositor failure cannot guarantee input cleanup.
+
+`Resize { width, height }` is available when `CAP_RESIZE` is negotiated and the
+consumer is not paused. The size is in frame pixels. A tiled window is sized by
+Hyprland's layout, so the agent floats it first, tags it
+`wayland-bridge-floated` and leaves it floating. It resizes nothing while a
+window on the workspace is fullscreen or maximized, nor a tiled window in a
+group; the stream then goes on at the window's own size.
+
+Floating windows can cover one another, so a button press on a covered part of a
+window the consumer has sized raises it first, but only if it has the focus and
+every window above it that overlaps it anywhere, not only at the point, is a
+floating, unpinned window with that tag. Dialogs and other windows that float by
+themselves never have it. A tiled window covered only by such windows is
+floated where it is first. Otherwise the press is dropped, as is a press while
+Hyprland refuses the window focus. The tag is a hint: any program of the same
+user can set it. It stays on the window after the stream ends, so a window later
+tiled and floated again by hand still counts.
+
+`--pid PID`, with `--window`, refuses a window that process does not own.
+Hyprland reuses the addresses of closed windows, so a caller that chose a
+window by its process should pass it.
+
+## Verification
+
+Both run in CI.
+
+`sh scripts/test-blood-e2e.sh` (x86-64 and ARM64) runs the unit tests, the shared
+protocol package's tests at the locked commit, and `scripts/e2e.py`: the built
+agent against a mock compositor and mock Hyprland sockets. It covers the
+catalogue, pixel conversion, the handshake, input and every path that releases
+it, pause, hide, close, limits, errors and exit statuses, and a compositor that
+stops reading.
+
+`sh scripts/test-hyprland.sh` (x86-64, needs `sudo modprobe vkms`) runs
+`scripts/hyprland/guest.py` against Hyprland 0.57.2 in a container with software
+rendering and real client windows: captured pixels, typed text, keysyms,
+clicks, scrolling, windows covered by another window or a panel, on a hidden
+workspace or holding a pointer lock, Omarchy-shaped shell layers, release on EOF
+and `SIGTERM`,
+resize, title and close, and whole and fractional monitor scales.
+
+Not yet covered: a physical Omarchy desktop, with GPU capture formats, its
+configuration and its latency. To check one, in an Omarchy terminal:
+
+1. Download the artifact for your machine from the latest CI run on `main` and
+   unpack it.
+2. List windows, then stream one with a v1 consumer:
+   `./wayland-bridge-agent --wayland-display "$WAYLAND_DISPLAY" --instance "$HYPRLAND_INSTANCE_SIGNATURE"`
+3. Add `--window ID --allow-input`, then type, click, scroll, resize a floating
+   window and disconnect while holding a key. Nothing should stay pressed.
+
+## Private session configuration
+
+Keep connection settings in your shell or a file outside the repository. `.env`,
+`.env.*`, `*.local` and `private/` are ignored as an additional guard; the repo
+does not read them automatically. The agent only takes explicit CLI arguments
+and `XDG_RUNTIME_DIR` from the environment.
+
+Audio and codecs are outside the bridge protocol. The consumer handles native
+macOS rendering.

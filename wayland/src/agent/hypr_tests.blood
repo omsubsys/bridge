@@ -1,0 +1,284 @@
+namespace hypr
+
+priv fn bad_address(text: str) -> bool {
+    try { let _ = parse_address(text)? } catch {
+        sys.Failed { .. } => return true
+    }
+    false
+}
+
+test "addresses give 64-bit values and 32-bit identities" {
+    assert parse_address("0x1234abcd")? == 0x1234abcd
+    assert parse_address("1234abcd")? == 0x1234abcd
+    assert parse_address(" 0X1234ABCD ")? == 0x1234abcd
+    assert bad_address("0x0")
+    assert bad_address("nope")
+    assert bad_address("")
+    assert bad_address("0x")
+    assert bad_address("+1")
+    assert bad_address("0x10000000000000000")
+    let reply = r#"[{"address":"0x123456789abcdef0","mapped":true,"hidden":false,"at":[1,2],"size":[96,64],"title":"test","class":"kitty"}]"#
+    let clients = parse_clients(std.bytes.of_str(reply).view_of())?
+    assert clients.len() == 1
+    assert clients[0].number() == .Some(0x123456789abcdef0)
+    assert clients[0].id()? == 0x9abcdef0
+    assert clients[0].is_listed()
+}
+
+test "client lists default missing fields and reject wrong types" {
+    let clients = parse_clients(std.bytes.of_str(r#"[{"address":"1"}]"#).view_of())?
+    assert !clients[0].mapped && !clients[0].hidden && clients[0].title == ""
+    assert !clients[0].is_listed()
+    for reply in ["{}", "[1]", r#"[{}]"#, r#"[{"address":"1","size":[1,2,3]}]"#, r#"[{"address":"1","title":3}]"#] {
+        let refused = try {
+            let _ = parse_clients(std.bytes.of_str(reply).view_of())?
+            false
+        } catch {
+            sys.Failed { .. } => true
+        }
+        assert refused
+    }
+}
+
+priv fn active(text: str) -> Option<u64> fails { sys.Failed } {
+    parse_active(std.bytes.of_str(text).view_of())?
+}
+
+test "the active window may be absent" {
+    assert active("{}")?.is_none()
+    assert active(r#"{"address":""}"#)?.is_none()
+    assert active(r#"{"address":5}"#)?.is_none()
+    assert active(r#"{"address":"0x2a","title":"x"}"#)? == .Some(42)
+}
+
+test "events name the window that closed or changed its title" {
+    assert parse_event("closewindow>>55aabbcc") is .Some(.Closed(0x55aabbcc))
+    assert parse_event("windowtitle>>55aabbcc,hello, world") is .Some(.Title { .. })
+    if parse_event("windowtitle>>55aabbcc,hello, world") is .Some(.Title { address, title }) {
+        assert address == 0x55aabbcc
+        assert title == "hello, world"
+    }
+    assert parse_event("workspace>>1") is .None
+    assert parse_event("windowtitle>>55aabbcc") is .None
+    assert parse_event("closewindow") is .None
+}
+
+test "addresses are sent back in lower-case hex" {
+    assert canonical_address(0x1) == "0x1"
+    assert canonical_address(0x55d0aa2b1c0f) == "0x55d0aa2b1c0f"
+}
+
+test "instance signatures cannot escape the runtime directory" {
+    for instance in ["", ".", "..", "a/b"] {
+        let refused = try {
+            let _ = Hyprland.new(instance, "/run/user/1000")?
+            false
+        } catch {
+            sys.Failed { .. } => true
+        }
+        assert refused
+    }
+    let h = Hyprland.new("sig", "/run/user/1000")?
+    assert h.socket == "/run/user/1000/hypr/sig/.socket.sock"
+    assert h.event_socket == "/run/user/1000/hypr/sig/.socket2.sock"
+}
+
+test "title events come from either form" {
+    if parse_event("windowtitlev2>>55aabbcc,hello, world") is .Some(.Title { address, title }) {
+        assert address == 0x55aabbcc && title == "hello, world"
+    } else {
+        assert false
+    }
+}
+
+test "monitor scale is read for the client's monitor" {
+    let reply = std.bytes.of_str(r#"[{"id":0,"scale":1.00},{"id":1,"scale":1.33}]"#)
+    assert parse_scale_percent(reply.view_of(), 1) == 133
+    assert parse_scale_percent(reply.view_of(), 0) == 100
+    assert parse_scale_percent(reply.view_of(), 7) == 100
+    assert parse_scale_percent(std.bytes.of_str("unknown request").view_of(), 0) == 100
+}
+
+test "frame pixels map into logical pixels" {
+    assert logical(95, 96, 96) == 95
+    assert logical(191, 96, 192) == 95
+    assert logical(0, 96, 192) == 0
+    // 1920 logical pixels at 5/3 are 3200 wide, and 1.67 is a little high.
+    assert logical(3000, 1920, 3200) == 1800
+    assert logical(3199, 1920, 3200) == 1919
+}
+
+test "frame sizes are unscaled by the exact scale behind the reported one" {
+    assert unscaled(3200, 167) == 1920
+    assert unscaled(2560, 133) == 1920
+    assert unscaled(120, 200) == 60
+    assert unscaled(96, 100) == 96
+}
+
+priv fn clients(reply: str) -> Vec<Client> fails { sys.Failed } {
+    parse_clients(std.bytes.of_str(reply).view_of())?
+}
+
+priv fn monitors(reply: str) -> Vec<Monitor> {
+    parse_monitors(std.bytes.of_str(reply).view_of())
+}
+
+priv fn layers(reply: str, seen: Vec<Monitor>) -> Vec<Area> {
+    parse_layers(std.bytes.of_str(reply).view_of(), seen, Vec.new<Client>())
+}
+
+test "a window is reached only where nothing is drawn over it" {
+    let two = clients(r#"[
+        {"address":"1","mapped":true,"at":[0,0],"size":[400,400],"monitor":0,"floating":false,"workspace":{"name":"1"}},
+        {"address":"2","mapped":true,"at":[100,100],"size":[100,100],"monitor":0,"floating":true,"workspace":{"name":"1"}},
+        {"address":"3","mapped":true,"at":[150,150],"size":[100,100],"monitor":0,"floating":true,"workspace":{"name":"1"}},
+        {"address":"4","mapped":true,"at":[0,0],"size":[400,400],"monitor":0,"floating":true,"workspace":{"name":"2"}}
+    ]"#)?
+    let one = monitors(r#"[{"id":0,"name":"A","width":800,"height":600,"scale":1,"activeWorkspace":{"name":"1"},"specialWorkspace":{"name":""}}]"#)
+    let none = Vec.new<Area>()
+    // The tiled window, around the floating ones and under them.
+    assert under_pointer(two, 0, one, none, 50, 50)
+    assert !under_pointer(two, 0, one, none, 120, 120)
+    // Just outside a floating window is still its border.
+    assert !under_pointer(two, 0, one, none, 95, 150)
+    // Later floating windows are on top.
+    assert under_pointer(two, 1, one, none, 120, 120)
+    assert !under_pointer(two, 1, one, none, 180, 180)
+    assert under_pointer(two, 2, one, none, 180, 180)
+    // A window on a workspace that is not shown is not reached at all.
+    assert !under_pointer(two, 3, one, none, 300, 300)
+}
+
+test "fullscreen, pinned, special and layer surfaces go over windows" {
+    let all = clients(r#"[
+        {"address":"1","mapped":true,"at":[0,0],"size":[800,600],"monitor":0,"fullscreen":2,"workspace":{"name":"1"}},
+        {"address":"2","mapped":true,"at":[10,10],"size":[100,100],"monitor":0,"floating":true,"workspace":{"name":"1"}},
+        {"address":"3","mapped":true,"at":[300,300],"size":[100,100],"monitor":0,"floating":true,"pinned":true,"workspace":{"name":"9"}},
+        {"address":"4","mapped":true,"at":[0,0],"size":[800,600],"monitor":0,"workspace":{"name":"1"}}
+    ]"#)?
+    let one = monitors(r#"[{"id":0,"name":"A","width":1600,"height":1200,"scale":2.00,"activeWorkspace":{"name":"1"}}]"#)
+    let none = Vec.new<Area>()
+    assert under_pointer(all, 0, one, none, 50, 50)
+    assert !under_pointer(all, 0, one, none, 350, 350)
+    assert !under_pointer(all, 3, one, none, 500, 500)
+    assert !under_pointer(all, 1, one, none, 50, 50)
+    let bar = layers(r#"{"A":{"levels":{"0":[{"x":0,"y":0,"w":800,"h":600}],"2":[{"x":0,"y":0,"w":800,"h":30}],"3":[{"x":0,"y":0,"w":800,"h":600}]}}}"#, one)
+    assert bar.len() == 1
+    assert !under_pointer(all, 0, one, bar, 50, 20)
+    assert under_pointer(all, 0, one, bar, 50, 31)
+    let dimmed = monitors(r#"[{"id":0,"name":"A","activeWorkspace":{"name":"1"},"specialWorkspace":{"name":"special:x"}}]"#)
+    assert !under_pointer(all, 0, dimmed, none, 50, 50)
+}
+
+priv const SCREEN: str = r#"[{"id":0,"name":"A","x":0,"y":0,"width":1600,"height":1200,"scale":1.0,"activeWorkspace":{"name":"1"},"specialWorkspace":{"name":"special:s"}}]"#
+
+test "a pinned window is over a special workspace, not under it" {
+    let all = clients(r#"[
+        {"address":"1","mapped":true,"at":[0,0],"size":[800,600],"monitor":0,"floating":false,"workspace":{"name":"special:s"}},
+        {"address":"2","mapped":true,"at":[100,100],"size":[200,200],"monitor":0,"floating":true,"pinned":true,"workspace":{"name":"1"}}
+    ]"#)?
+    let one = monitors(SCREEN)
+    let none = Vec.new<Area>()
+    assert !under_pointer(all, 0, one, none, 200, 200)
+    assert under_pointer(all, 0, one, none, 500, 500)
+    assert under_pointer(all, 1, one, none, 200, 200)
+}
+
+test "a hidden window covers nothing" {
+    let all = clients(r#"[
+        {"address":"1","mapped":true,"at":[0,0],"size":[800,600],"monitor":0,"floating":false,"workspace":{"name":"1"}},
+        {"address":"2","mapped":true,"hidden":true,"at":[100,100],"size":[200,200],"monitor":0,"floating":true,"workspace":{"name":"1"}}
+    ]"#)?
+    assert under_pointer(all, 0, Vec.new<Monitor>(), Vec.new<Area>(), 200, 200)
+}
+
+test "a point on no monitor reaches nothing" {
+    let all = clients(r#"[
+        {"address":"1","mapped":true,"at":[-100,-40],"size":[800,600],"monitor":0,"floating":true,"workspace":{"name":"1"}}
+    ]"#)?
+    let two = monitors(r#"[
+        {"id":0,"name":"A","x":0,"y":0,"width":640,"height":480,"scale":1.0},
+        {"id":1,"name":"B","x":640,"y":100,"width":640,"height":480,"scale":1.0}
+    ]"#)
+    let none = Vec.new<Area>()
+    assert under_pointer(all, 0, two, none, 10, 10)
+    assert !under_pointer(all, 0, two, none, 10, -1)
+    assert !under_pointer(all, 0, two, none, -1, 10)
+    assert under_pointer(all, 0, two, none, 650, 110)
+    assert !under_pointer(all, 0, two, none, 650, 90)
+}
+
+test "a rotated monitor is as wide as it was tall" {
+    let turned = monitors(r#"[{"id":0,"name":"A","x":10,"y":20,"width":1920,"height":1080,"scale":1.5,"transform":3}]"#)
+    assert turned[0].width == 720 && turned[0].height == 1280
+    assert turned[0].x == 10 && turned[0].y == 20
+    let upright = monitors(r#"[{"id":0,"name":"A","width":1920,"height":1080,"scale":1.5,"transform":2}]"#)
+    assert upright[0].width == 1280 && upright[0].height == 720
+}
+
+test "a layer counts only in the strips its own monitor reserves" {
+    // A rotated, scaled monitor at an offset with a bar on the left, beside one
+    // with a bar along the bottom. Both list a surface covering nearly all.
+    let two = monitors(r#"[
+        {"id":0,"name":"A","x":1000,"y":0,"width":1620,"height":1200,"scale":1.5,"transform":1,"reserved":[30,0,0,0]},
+        {"id":1,"name":"B","x":0,"y":0,"width":1000,"height":600,"scale":1.0,"reserved":[0,0,0,40]}
+    ]"#)
+    assert two[0].width == 800 && two[0].height == 1080
+    let found = layers(r#"{
+        "A":{"levels":{"2":[{"x":1000,"y":0,"w":799,"h":1079,"alpha":1}]}},
+        "B":{"levels":{"3":[{"x":0,"y":0,"w":999,"h":599,"alpha":1}]}}
+    }"#, two)
+    assert found.len() == 2
+    assert found[0].x == 1000 && found[0].y == 0 && found[0].width == 30 && found[0].height == 1079
+    assert found[1].x == 0 && found[1].y == 560 && found[1].width == 999 && found[1].height == 39
+}
+
+test "reserved strips on the right and top count, and only where the layer is" {
+    let one = monitors(r#"[{"id":0,"name":"A","width":1000,"height":600,"scale":1.0,"reserved":[0,26,50,0]}]"#)
+    let found = layers(r#"{"A":{"levels":{"2":[{"x":900,"y":0,"w":100,"h":300}]}}}"#, one)
+    assert found.len() == 2
+    assert found[0].x == 900 && found[0].y == 0 && found[0].width == 100 && found[0].height == 26
+    assert found[1].x == 950 && found[1].y == 0 && found[1].width == 50 && found[1].height == 300
+}
+
+test "every strip is placed from its monitor's own corner" {
+    let one = monitors(r#"[{"id":0,"name":"A","x":2000,"y":500,"width":1000,"height":600,"scale":1.0,"reserved":[10,20,30,40]}]"#)
+    let found = layers(r#"{"A":{"levels":{"2":[{"x":2000,"y":500,"w":999,"h":599}]}}}"#, one)
+    assert found.len() == 4
+    assert found[0].x == 2000 && found[0].y == 500 && found[0].width == 10
+    assert found[1].x == 2000 && found[1].y == 500 && found[1].height == 20
+    assert found[2].x == 2970 && found[2].y == 500 && found[2].width == 29
+    assert found[3].x == 2000 && found[3].y == 1060 && found[3].height == 39
+}
+
+test "a layer on a monitor reserving nothing covers nothing, and one not saying covers all" {
+    let level = r#"{"A":{"levels":{"2":[{"x":0,"y":0,"w":100,"h":100}]}}}"#
+    let none = monitors(r#"[{"id":0,"name":"A","width":1000,"height":600,"scale":1.0,"reserved":[0,0,0,0]}]"#)
+    assert layers(level, none).len() == 0
+    let silent = monitors(r#"[{"id":0,"name":"A","width":1000,"height":600,"scale":1.0}]"#)
+    assert layers(level, silent).len() == 1
+}
+
+test "a batch reply splits into its objects and lists" {
+    let reply = std.bytes.of_str("{\"a\":\"}\\\"]\"}\n\n\n[\n\n\n\n[1]]\n\n\nno such option\n\n\n{}")
+    let view = reply.view_of()
+    let parts = split_batch(view)
+    assert parts.len() == 4
+    let (start, end) = parts[1]
+    assert view[start] == '[' && view[end - 1] == ']'
+}
+
+test "a window is refused to a process that does not own it" {
+    let clients = parse_clients(std.bytes.of_str(r#"[{"address":"1","pid":42},{"address":"2"}]"#).view_of())?
+    assert clients[0].pid == 42 && clients[1].pid == 0
+    for i in 0..clients.len() {
+        let refused = try {
+            clients[i].check_owner(if i == 0 { 43 } else { 42 })?
+            false
+        } catch {
+            sys.Failed { .. } => true
+        }
+        assert refused
+    }
+    clients[0].check_owner(42)?
+}

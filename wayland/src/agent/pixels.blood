@@ -1,0 +1,76 @@
+namespace pixels
+
+pub const FORMAT_ARGB8888: u32 = 0
+pub const FORMAT_XRGB8888: u32 = 1
+
+/// The compositor's buffer layout for one frame, checked before allocating.
+@derive(Copy, Eq)
+pub struct Layout {
+    pub format: u32
+    pub width: u32
+    pub height: u32
+    pub stride: u32
+}
+
+/// Bytes of packed pixels, or the reason this layout cannot be captured.
+pub fn packed_size(l: Layout) -> u64 fails { sys.Failed } {
+    if !(l.format == FORMAT_ARGB8888 || l.format == FORMAT_XRGB8888) {
+        fail sys.Failed { reason: "unsupported wl_shm pixel format" }
+    }
+    if l.width == 0 || l.height == 0 || l.width > 16384 || l.height > 16384 {
+        fail sys.Failed { reason: "invalid frame dimensions" }
+    }
+    let row = l.width.to_u64() * 4
+    let size = row * l.height.to_u64()
+    if size > (protocol.MAX_PAYLOAD - 8).to_u64() {
+        fail sys.Failed { reason: "frame exceeds payload limit" }
+    }
+    if l.stride.to_u64() < row {
+        fail sys.Failed { reason: "frame stride is too small" }
+    }
+    size
+}
+
+/// Append the wl_shm ARGB8888 or XRGB8888 image in the file `memory` to `out`
+/// as packed opaque RGBA8. The pixels are read straight into `out`.
+pub fn read(l: Layout, y_invert: bool, memory: i32, mut out: std.bytes.Bytes) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
+    let size = packed_size(l)?
+    let stride = l.stride.to_u64()
+    let height = l.height.to_u64()
+    let row_bytes = l.width.to_u64() * 4
+    let start = out.len()
+    out.reserve(size)
+    // Rows that are packed and the right way up come in one read.
+    let rows: u64 = if stride == row_bytes && !y_invert { 1 } else { height }
+    let count = size / rows
+    for row in 0..rows {
+        let source_row = if y_invert { height - 1 - row } else { row }
+        let got = try { out.read_at(memory, source_row * stride, count)? } catch {
+            std.os.Errno { code } => fail sys.os_error(code)
+        }
+        if got != count {
+            fail sys.Failed { reason: "frame buffer is truncated" }
+        }
+    }
+    swap_red_and_blue(mut out.slice_mut(start, start + size))
+}
+
+/// Turn little-endian compositor pixels, B, G, R and unused or alpha, into RGBA
+/// with full alpha.
+priv fn swap_red_and_blue(mut pixels: [u8]) {
+    let order = std.simd.u8x16.from_array([2u8, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15])
+    let alpha = std.simd.u8x16.from_array([0u8, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    let at: u64 = 0
+    while at + 16 <= pixels.len() {
+        let four = std.simd.u8x16.load(pixels, at)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(four, order) | alpha, mut pixels, at)
+        at += 16
+    }
+    while at + 4 <= pixels.len() {
+        let blue = pixels[at]
+        pixels[at] = pixels[at + 2]
+        pixels[at + 2] = blue
+        pixels[at + 3] = 255
+        at += 4
+    }
+}

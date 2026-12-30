@@ -1,0 +1,478 @@
+namespace input
+
+// Held input for one transport. Keysyms are level-zero keysyms with explicit
+// modifier keys, the same contract as the X11 agent.
+
+priv struct Held {
+    keysym: u32
+    code: u32
+}
+
+pub struct State {
+    priv address: u64
+    priv window: u32
+    /// Held keys in ascending keysym order.
+    priv keys: Vec<Held>
+    /// Held core buttons 1 to 3, ascending.
+    priv buttons: Vec<u8>
+    priv position: Option<(u32, u32)>
+    /// The size of the last frame sent, which pointer coordinates are in.
+    priv frame: Option<(u32, u32)>
+    /// The consumer has sized the window, so it floats among others that do.
+    priv sized: bool
+    /// The process the window must belong to.
+    priv owner: Option<i64>
+    priv locked: u32
+    priv started: u64
+    /// When a dropped input was last reported, or 0, and how many since.
+    priv said: u64
+    priv unsaid: u64
+}
+
+pub fn State.new(address: u64, window: u32, started: u64) -> State {
+    State {
+        address: address
+        window: window
+        keys: Vec.new<Held>()
+        buttons: Vec.new<u8>()
+        position: .None
+        frame: .None
+        sized: false
+        owner: .None
+        locked: 0
+        started: started
+        said: 0
+        unsaid: 0
+    }
+}
+
+priv fn State.time(s: State) -> u32 needs { std.sys.Clock } {
+    ((std.sys.Clock.now() - s.started) / 1000000).to_u32()
+}
+
+/// Input goes only to a window of `pid`: an address is reused.
+pub fn State.owned_by(mut s: State, pid: i64) {
+    s.owner = .Some(pid)
+}
+
+priv fn State.owns(s: State, client: hypr.Client) fails { sys.Failed } {
+    if s.owner is .Some(pid) { client.check_owner(pid)? }
+}
+
+priv fn State.focused(s: State, h: hypr.Hyprland) -> bool needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    if h.active_address()? != .Some(s.address) { return false }
+    if s.owner.is_some() {
+        let .Some(client) = h.window(s.window)? else { return false }
+        s.owns(client)?
+    }
+    true
+}
+
+/// Whether anything is held that must be released if focus is lost.
+pub fn State.needs_focus(s: State) -> bool {
+    !s.keys.is_empty() || !s.buttons.is_empty()
+}
+
+priv fn State.depressed(s: State) -> u32 {
+    let mask: u32 = 0
+    for held in s.keys {
+        mask |= keymap.depressed_mask(held.keysym)
+    }
+    mask
+}
+
+priv fn linux_button(button: u8) -> u32 {
+    match button {
+        1 => 0x110
+        2 => 0x112
+        _ => 0x111
+    }
+}
+
+pub fn State.release(mut s: State, mut w: wayland.Session) needs { std.sys.Clock } {
+    let time = s.time()
+    for held in s.keys {
+        w.key(time, held.code, false)
+    }
+    for button in s.buttons {
+        w.button(time, linux_button(button), false)
+    }
+    if !s.buttons.is_empty() {
+        w.pointer_frame()
+    }
+    s.keys.clear()
+    s.buttons.clear()
+    s.position = .None
+    w.modifiers(s.depressed(), s.locked)
+}
+
+/// The consumer has given the window a size from now on.
+pub fn State.resized(mut s: State) {
+    s.sized = true
+}
+
+/// Pointer coordinates are in the last frame sent from now on.
+pub fn State.framed(mut s: State, width: u32, height: u32) {
+    s.frame = .Some((width, height))
+}
+
+/// Where the frame coordinate `x, y` falls on the desktop, or nothing if that
+/// is outside the frame. Before the first frame the coordinates are the
+/// window's own.
+priv fn State.point(s: State, client: hypr.Client, x: u32, y: u32) -> Option<(i64, i64)> fails { sys.Failed } {
+    let width = client.pixel_width()?
+    let height = client.pixel_height()?
+    let (frame_width, frame_height) = s.frame ?? (width, height)
+    if x >= frame_width || y >= frame_height {
+        return .None
+    }
+    let local_x = hypr.logical(x, width.to_u64(), frame_width).to_i64()
+    let local_y = hypr.logical(y, height.to_u64(), frame_height).to_i64()
+    let max: i64 = std.i64.MAX
+    if client.x > max - local_x || client.y > max - local_y {
+        fail sys.Failed { reason: "pointer coordinate overflow" }
+    }
+    .Some((client.x + local_x, client.y + local_y))
+}
+
+/// The desktop position of the frame coordinate `x, y`, which must be inside
+/// the window.
+priv fn State.locate(s: State, h: hypr.Hyprland, x: u32, y: u32) -> (i64, i64) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let .Some(client) = h.window(s.window)? else {
+        fail sys.Failed { reason: "selected window vanished" }
+    }
+    s.owns(client)?
+    let .Some(found) = s.point(client, x, y)? else {
+        fail sys.Failed { reason: "pointer outside window" }
+    }
+    found
+}
+
+/// What input at the pointer position would meet.
+@derive(Copy)
+priv struct View {
+    /// The desktop position.
+    x: i64
+    y: i64
+    /// Nothing is over the window there, so the pointer reaches it.
+    exposed: bool
+    focused: bool
+    /// Raising the window would uncover the position and nothing else.
+    raisable: bool
+    /// The window is tiled, and floating it where it is and raising it would.
+    floatable: bool
+    /// A bridge agent floated the window.
+    tagged: bool
+    /// The window's desktop position and size.
+    left: i64
+    top: i64
+    width: i64
+    height: i64
+    follows: bool
+    /// The pointer is at the position.
+    there: bool
+    /// Where the pointer is, if Hyprland told.
+    pointer: Option<(i64, i64)>
+    /// Wherever the pointer is, its input reaches the window. A pointer lock
+    /// keeps it from going where it is sent.
+    landed: bool
+}
+
+/// Say on standard error that input was dropped and why, at most once a
+/// second. Nothing is written to a pipe that is full or gone: the stream matters
+/// more than the line.
+priv fn State.dropped(mut s: State, why: str) needs { sys.Shim, std.os.Libc, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if s.said != 0 && now - s.said < 1000000000 {
+        s.unsaid += 1
+        return
+    }
+    let more = s.unsaid
+    s.said = now
+    s.unsaid = 0
+    let line = if more == 0 {
+        "wayland-bridge-agent: dropped $why\n"
+    } else {
+        "wayland-bridge-agent: dropped $why (and $more more before it)\n"
+    }
+    let _: Option<()> = try say(line)
+}
+
+/// Write `line` to standard error if it can be taken without waiting.
+priv fn say(line: str) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed, std.os.Errno } {
+    if sys.poll([2], [sys.POLLOUT], 0)? != 0 {
+        let _ = std.os.Libc.write(2, std.bytes.of_str(line).view_of())?
+    }
+}
+
+/// Nothing if the frame coordinate `x, y` is outside the window.
+priv fn State.look(s: State, h: hypr.Hyprland, x: u32, y: u32) -> Option<View> needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let scene = h.scene()?
+    let .Some(index) = hypr.index_of(scene.clients, s.window)? else {
+        fail sys.Failed { reason: "selected window vanished" }
+    }
+    s.owns(scene.clients[index])?
+    let .Some((global_x, global_y)) = s.point(scene.clients[index], x, y)? else { return .None }
+    let landed = if scene.pointer is .Some((at_x, at_y)) {
+        hypr.inside(scene.clients, index, at_x, at_y) &&
+            hypr.under_pointer(scene.clients, index, scene.monitors, scene.layers, at_x, at_y)
+    } else {
+        false
+    }
+    .Some(View {
+        x: global_x
+        y: global_y
+        landed: landed
+        exposed: hypr.under_pointer(scene.clients, index, scene.monitors, scene.layers, global_x, global_y)
+        focused: scene.active == .Some(s.address)
+        raisable: hypr.may_raise(scene.clients, index, scene.monitors, scene.layers, global_x, global_y)
+        floatable: hypr.may_float_and_raise(scene.clients, index, scene.monitors, scene.layers, global_x, global_y)
+        tagged: scene.clients[index].tagged
+        left: scene.clients[index].x
+        top: scene.clients[index].y
+        width: scene.clients[index].width
+        height: scene.clients[index].height
+        follows: scene.follows
+        there: scene.pointer == .Some((global_x, global_y))
+        pointer: scene.pointer
+    })
+}
+
+priv fn State.view(s: State, h: hypr.Hyprland, x: u32, y: u32) -> View needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let .Some(view) = s.look(h, x, y)? else {
+        fail sys.Failed { reason: "pointer outside window" }
+    }
+    view
+}
+
+priv fn State.motion(mut s: State, mut h: hypr.Hyprland, x: u32, y: u32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let (global_x, global_y) = s.locate(h, x, y)?
+    s.position = .Some((x, y))
+    let focused = s.focused(h)?
+    if !focused && s.buttons.is_empty() { return }
+    h.move_cursor(global_x, global_y)?
+}
+
+/// Whether the pointer position is already `x, y`.
+pub fn State.at(s: State, x: u32, y: u32) -> bool {
+    s.position == .Some((x, y))
+}
+
+/// Scroll the selected window at the last pointer position, once for each of
+/// `wheel`, buttons 4 and 5. Scrolling never focuses a window, and is dropped
+/// unless it can only reach the selected one.
+pub fn State.scroll(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, wheel: Vec<protocol.Button>) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let .Some((x, y)) = s.position else {
+        s.dropped("a scroll: the pointer has no position yet")
+        return
+    }
+    // Looked at before moving, so the pointer is not put on another window.
+    let .Some(view) = s.look(h, x, y)? else {
+        s.dropped("a scroll: the position is outside the window")
+        return
+    }
+    if !view.exposed {
+        s.dropped("a scroll: something else is at the position")
+        return
+    }
+    if !view.focused && !view.follows {
+        s.dropped("a scroll: the window is not focused and input:follow_mouse is 0")
+        return
+    }
+    if !view.there {
+        h.move_cursor(view.x, view.y)?
+        let .Some(moved) = s.look(h, x, y)? else {
+            s.dropped("a scroll: the position is outside the window")
+            return
+        }
+        // Where the warp did not take, as under a pointer lock, Hyprland keeps
+        // the input on the focused window whatever is under the pointer.
+        if !moved.landed || (!moved.there && !moved.focused) {
+            s.dropped("a scroll: the pointer is not on the window")
+            return
+        }
+    }
+    for button in wheel {
+        // 15 units up or down, in 24.8 fixed point.
+        w.scroll(s.time(), if button == 4 { -3840 } else { 3840 })
+        w.pointer_frame()
+    }
+}
+
+/// Float a tiled window where it is and raise it. `.None`, having said why,
+/// when the press at `x, y` must be dropped: something could not be done, or the
+/// position is no longer the same place in the window. The window is then tiled
+/// again, so it is not left floating over another. The stream goes on.
+priv fn State.bring_up(mut s: State, mut h: hypr.Hyprland, x: u32, y: u32, was: View) -> Option<View> needs { sys.Shim, std.os.Libc, std.sys.Clock } {
+    let brought: Option<View> = try {
+        h.float_window(s.address)?
+        // Tagged at once: whatever fails next, what floats is marked as ours.
+        h.tag_window(s.address)?
+        // Floating restores the size and position the window last had.
+        h.resize_window(s.address, was.width.to_u64(), was.height.to_u64())?
+        h.place_window(s.address, was.left, was.top)?
+        h.raise_window(s.address)?
+        let now = s.view(h, x, y)?
+        if now.width == was.width && now.height == was.height && now.x - now.left == was.x - was.left &&
+            now.y - now.top == was.y - was.top && now.left == was.left && now.top == was.top {
+            .Some(now)
+        } else {
+            s.dropped("a button press: the window moved when it was floated")
+            .None
+        }
+    } catch {
+        sys.Failed { .. } => {
+            s.dropped("a button press: the window could not be brought to the front")
+            .None
+        }
+    }
+    if brought.is_none() {
+        // The tag stays if the window could not be tiled.
+        try {
+            h.tile_window(s.address)?
+            h.untag_window(s.address)?
+        } catch {
+            sys.Failed { .. } => s.dropped("the window's place in the tiling: it was left floating")
+        }
+    }
+    brought
+}
+
+priv fn State.click(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, button: u8, pressed: bool) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    if button > 3 {
+        fail sys.Failed { reason: "only core buttons 1 through 5 are supported" }
+    }
+    if pressed {
+        let .Some((x, y)) = s.position else {
+            if !s.focused(h)? {
+                h.focus_window(s.address)?
+            }
+            fail sys.Failed { reason: "pointer position unknown before button press" }
+        }
+        let view = s.view(h, x, y)?
+        if !view.focused {
+            h.focus_window(s.address)?
+            view = s.view(h, x, y)?
+        }
+        // Windows the consumers sized float over one another, where the layout
+        // kept them apart. A press brings its own window to the front of them,
+        // once it has the focus: Hyprland refuses that under a modal dialog, a
+        // session lock or a launcher, and answers that all is well.
+        if !view.exposed && view.focused && view.raisable && (s.sized || view.tagged) {
+            h.raise_window(s.address)?
+            view = s.view(h, x, y)?
+        }
+        // A tiled window is under every floating one, so it has to float first.
+        if !view.exposed && view.focused && view.floatable {
+            let .Some(afloat) = s.bring_up(mut h, x, y, view) else { return }
+            view = afloat
+        }
+        // A press on a covered part of the window is dropped.
+        if !view.exposed {
+            s.dropped("a button press: something else is at the position")
+            return
+        }
+        // Hyprland refuses the focus under a modal dialog, a session lock or a
+        // launcher that holds the keyboard. Nothing is held, so the release
+        // does nothing either.
+        if !view.focused {
+            s.dropped("a button press: the window could not be focused")
+            return
+        }
+        // A pointer lock leaves the pointer where it was. Anywhere else, short of
+        // the position, something else moved it.
+        let held = true
+        if !view.there {
+            let before = view.pointer
+            h.move_cursor(view.x, view.y)?
+            view = s.view(h, x, y)?
+            held = view.there || view.pointer == before
+        }
+        if !view.focused {
+            s.dropped("a button press: the window lost the focus")
+            return
+        }
+        if !view.landed || !held {
+            s.dropped("a button press: the pointer is not on the window")
+            return
+        }
+        w.button(s.time(), linux_button(button), true)
+        w.pointer_frame()
+        if !s.buttons.contains(button) {
+            s.buttons.push(button)
+            s.buttons.sort()
+        }
+    } else {
+        if s.buttons.contains(button) {
+            s.buttons.retain { b => b != button }
+            w.button(s.time(), linux_button(button), false)
+            w.pointer_frame()
+        }
+    }
+}
+
+priv fn State.held(s: State, keysym: u32) -> Option<u64> {
+    for i in 0..s.keys.len() {
+        if s.keys[i].keysym == keysym { return .Some(i) }
+    }
+    .None
+}
+
+/// Record a new press, keeping the list ordered by keysym.
+priv fn State.hold(mut s: State, keysym: u32, code: u32) {
+    let keys = Vec.new<Held>()
+    let placed = false
+    for held in s.keys {
+        if !placed && keysym < held.keysym {
+            keys.push(Held { keysym: keysym, code: code })
+            placed = true
+        }
+        keys.push(Held { keysym: held.keysym, code: held.code })
+    }
+    if !placed {
+        keys.push(Held { keysym: keysym, code: code })
+    }
+    s.keys = keys
+}
+
+priv fn State.press(mut s: State, h: hypr.Hyprland, mut w: wayland.Session, keysym: u32, pressed: bool) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    if !s.focused(h)? {
+        s.release(mut w)
+        if pressed {
+            s.dropped("a key press: the window is not focused")
+        }
+        return
+    }
+    if keysym == 0 {
+        fail sys.Failed { reason: "invalid keysym" }
+    }
+    let code: u32 = 0
+    if s.held(keysym) is .Some(at) {
+        code = s.keys[at].code
+    } else {
+        if !pressed { return }
+        // Nothing is held or toggled for it, so its release does nothing too.
+        let .Some(found) = keymap.keycode(keysym) else {
+            s.dropped("a key press: the keysym has no level-zero keycode")
+            return
+        }
+        code = found
+        s.locked ^= keymap.locked_mask(keysym)
+        s.hold(keysym, code)
+    }
+    w.key(s.time(), code, pressed)
+    w.modifiers(s.depressed(), s.locked)
+    if !pressed {
+        s.keys.retain { held => held.keysym != keysym }
+        w.modifiers(s.depressed(), s.locked)
+    }
+}
+
+pub fn State.apply(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, event: protocol.Input) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    match event {
+        .ReleaseAll => s.release(mut w)
+        .Motion { x, y } => s.motion(mut h, x, y)?
+        .Button { button, pressed } => s.click(mut h, mut w, button, pressed)?
+        .Key { keysym, pressed } => s.press(h, mut w, keysym, pressed)?
+    }
+}
