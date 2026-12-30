@@ -1,0 +1,642 @@
+namespace inject
+
+const KEY_PRESS: u8 = 2
+const KEY_RELEASE: u8 = 3
+const BUTTON_PRESS: u8 = 4
+const BUTTON_RELEASE: u8 = 5
+const MOTION: u8 = 6
+const MAP_STATE_VIEWABLE: u8 = 2
+// Window trees, with a manager's frame or a toolkit's children, are shallow.
+const MAX_DEPTH: u64 = 64
+/// How long a press waits for the focus the compositor was asked for.
+const FOCUS_WAIT_NS: u64 = 200000000
+const FOCUS_CHECK_MS: i32 = 5
+/// How long presses stop waiting after the focus never came.
+const FOCUS_REST_NS: u64 = 30000000000
+/// How often, at most, an ignored press is reported.
+const WARN_EVERY_NS: u64 = 10000000000
+const SHIFT_L: u32 = 0xffe1
+const SHIFT_R: u32 = 0xffe2
+const NUM_LOCK: u32 = 0xff7f
+const SCROLL_LOCK: u32 = 0xff14
+/// How many keycodes a transport gives symbols before it reuses one. A client
+/// that falls this many new characters behind reads the wrong one.
+const MAX_MAPPED: u64 = 32
+
+/// A keycode this transport gave a symbol.
+@derive(Copy)
+priv struct Mapped {
+    keysym: u32
+    keycode: u8
+}
+
+@derive(Copy)
+priv struct Held {
+    keysym: u32
+    keycode: u8
+    /// The modifiers this key stands for, looked up once when it was pressed.
+    modifiers: u8
+    /// The server's repeat of this key is off until it is released.
+    hushed: bool
+}
+
+/// What a transport may do to its window.
+@derive(Copy)
+pub enum Mode {
+    View
+    /// All input needs the window to hold keyboard focus.
+    Focused
+    /// Keys need focus. Clicks may land on an unfocused window, as on a desktop.
+    Desktop
+}
+
+@derive(Copy)
+priv struct Point {
+    x: u32
+    y: u32
+}
+
+/// Keys and buttons pressed by this transport. Only these are ever released.
+pub struct Injector {
+    priv window: u32
+    priv xtest: u8
+    /// XKB's major opcode, or 0.
+    priv xkb: u8
+    /// The last XTEST modifier key pressed alone set its modifier, as on Xorg.
+    priv xtest_sets: bool
+    /// Under XWayland the compositor overwrites the modifiers whenever the
+    /// desktop's own change, so each event is checked whatever XTEST sets.
+    priv xwayland: bool
+    /// Owns this transport's records on the server.
+    priv owner: u32
+    priv names: x11.Names
+    priv keys: Vec<Held>
+    /// Least recently typed first.
+    priv mapped: Vec<Mapped>
+    priv buttons: Vec<protocol.Button>
+    /// The last motion pointed off screen, so the pointer is not where the
+    /// consumer thinks it is and a press would land somewhere else.
+    priv astray: bool
+    priv desktop: bool
+    /// Where the consumer's pointer is. Only desktop transports keep it.
+    priv at: Option<Point>
+    pub compositor: hyprland.Compositor
+    /// Until then a press does not wait for focus.
+    priv no_wait_until: u64
+    /// Until then an ignored press is not reported again.
+    priv quiet_until: u64
+}
+
+/// An injector for view-only streams. It never holds anything.
+pub fn disabled(window: u32) -> Injector {
+    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, xwayland: false, owner: 0, names: x11.no_names(), keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0, quiet_until: 0 }
+}
+
+pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs { std.sys.Env, std.os.Libc } fails { x11.Unavailable } {
+    let xtest = x11.start_xtest(mut d)?
+    let xkb = x11.start_xkb(mut d)
+    // An agent that was killed may have left input held or a key not repeating.
+    let owner = x11.create_hidden_window(mut d)?
+    let names = x11.recover_input(mut d, xtest, owner)?
+    let xwayland = x11.is_xwayland(mut d)
+    if xwayland { x11.spend_first_key(mut d, xtest)? }
+    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: xwayland, owner: owner, names: names, keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0 }
+}
+
+pub fn Injector.holding(i: Injector) -> bool {
+    i.keys.len() > 0 || i.buttons.len() > 0
+}
+
+pub fn Injector.release(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
+    let releases = x11.batch()
+    i.add_key_releases(mut releases, d.root)
+    for button in i.buttons.view_of() {
+        releases.input(d.root, i.xtest, BUTTON_RELEASE, button, 0, 0)
+        releases.forget(d.root, i.names.atom(.Button, button))
+    }
+    let _ = releases.send(mut d)?
+    i.keys.clear()
+    i.buttons.clear()
+    i.at = .None
+}
+
+pub fn Injector.release_keys(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
+    let releases = x11.batch()
+    i.add_key_releases(mut releases, d.root)
+    let _ = releases.send(mut d)?
+    i.keys.clear()
+}
+
+/// Empty the keycodes this transport mapped. Only as it ends: a client may look
+/// a key up long after it was released.
+pub fn Injector.unmap(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
+    if i.mapped.is_empty() { return }
+    x11.grab_server(mut d)?
+    for m in i.mapped.view_of() {
+        let atom = i.names.atom(.Mapped, m.keycode)
+        // Another agent may have taken the keycode over since.
+        if !x11.mapped_by_other(mut d, atom, i.owner)? { x11.unmap(mut d, atom, m.keycode)? }
+    }
+    x11.ungrab_server(mut d)?
+    i.mapped.clear()
+}
+
+priv fn Injector.add_key_releases(i: Injector, mut releases: x11.Batch, root: u32) {
+    for held in i.keys.view_of() {
+        releases.input(root, i.xtest, KEY_RELEASE, held.keycode, 0, 0)
+        releases.forget(root, i.names.atom(.Key, held.keycode))
+        if held.hushed { i.add_unhush(mut releases, root, held.keycode) }
+    }
+}
+
+priv fn Injector.add_unhush(i: Injector, mut batch: x11.Batch, root: u32, keycode: u8) {
+    batch.repeat(keycode, true)
+    batch.forget(root, i.names.atom(.Hushed, keycode))
+}
+
+/// Release held input because the keyboard focus is elsewhere. Under Hyprland
+/// the next click brings it back, so that click must still know where it is.
+pub fn Injector.lose_focus(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
+    let at = i.at
+    i.release(mut d)?
+    if i.compositor.present() { i.at = at }
+}
+
+/// Release held input once the window no longer has keyboard focus. A desktop
+/// click does not need focus, so there only held keys count.
+pub fn Injector.check_focus(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
+    // Focus that was only slow is waited for again. Its event wakes the caller.
+    if i.no_wait_until != 0 && i.has_focus(mut d)? { i.no_wait_until = 0 }
+    let needed = if i.desktop { i.keys.len() > 0 } else { i.holding() }
+    if needed && !i.has_focus(mut d)? {
+        i.lose_focus(mut d)?
+    }
+}
+
+/// Keyboard focus is on the window or inside it: toolkits such as GTK focus a
+/// child of their window. A window that vanishes during the walk does not count.
+priv fn Injector.has_focus(i: Injector, mut d: x11.Display) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    let at = x11.get_input_focus(mut d)?
+    let depth: u64 = 0
+    while at != i.window {
+        // 0 is None and 1 is PointerRoot.
+        if at <= 1 || at == d.root || depth >= MAX_DEPTH { return false }
+        let .Some(parent) = x11.parent_window(mut d, at)? else { return false }
+        at = parent
+        depth += 1
+    }
+    true
+}
+
+/// What has to happen before the server grab. False when nothing is left to do.
+pub fn Injector.prepare(mut i: Injector, mut d: x11.Display, input: protocol.Input) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+    if input is .ReleaseAll {
+        i.release(mut d)?
+        return false
+    }
+    if i.desktop && i.buttons.is_empty() && i.compositor.present() {
+        if input is .Button { button, pressed } {
+            // Buttons 4 and 5 scroll.
+            if pressed && button <= 3 { i.present(mut d)? }
+        }
+    }
+    true
+}
+
+/// Ask the compositor to raise and focus the window when a click would miss it,
+/// because another window covers the point or it lacks the keyboard. A native
+/// Wayland window does the latter without showing in X11. This cannot happen
+/// under the server grab, which would hold up the raise, so the press is checked
+/// again afterwards.
+priv fn Injector.present(mut i: Injector, mut d: x11.Display) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+    let .Some(to) = i.at else { return }
+    let .Some(attrs) = x11.get_window_attributes(mut d, i.window)? else { return }
+    let .Some(geometry) = x11.get_geometry(mut d, i.window)? else { return }
+    if attrs.map_state != MAP_STATE_VIEWABLE || to.x >= geometry.width.to_u32() || to.y >= geometry.height.to_u32() { return }
+    if i.uncovered_point(mut d, geometry, to)?.is_some() && i.has_focus(mut d)? { return }
+    if i.compositor.raise(mut d, i.window)? && std.sys.Clock.now() >= i.no_wait_until { i.await_focus(mut d)? }
+}
+
+/// The compositor's focus change can reach the X server after its reply, and a
+/// key that follows the click needs it.
+priv fn Injector.await_focus(mut i: Injector, mut d: x11.Display) needs { std.sys.Clock, std.os.Libc } fails { x11.Unavailable } {
+    let deadline = std.sys.Clock.now() + FOCUS_WAIT_NS
+    while !i.has_focus(mut d)? && std.sys.Clock.now() < deadline {
+        pause(FOCUS_CHECK_MS)
+    }
+    // A window that never takes focus must not slow every click.
+    if !i.has_focus(mut d)? { i.no_wait_until = std.sys.Clock.now() + FOCUS_REST_NS }
+}
+
+priv fn pause(ms: i32) needs { std.os.Libc } {
+    // poll ignores a negative descriptor, so this only waits.
+    let fds = std.os.poll_batch(-1, 0)
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), ms) catch {
+        std.os.Errno { .. } => return
+    }
+}
+
+/// Validate and inject. The caller holds the server grab, so no other X client
+/// can change focus or stacking in between, and has handled the events from
+/// before it. Closing the connection drops the grab.
+pub fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+    let focused = i.has_focus(mut d)?
+    if !focused && (!i.desktop || input is .Key { .. }) {
+        i.lose_focus(mut d)?
+        return
+    }
+    let attrs = x11.get_window_attributes(mut d, i.window)?
+    let geometry = x11.get_geometry(mut d, i.window)?
+    let .Some(attrs) = attrs else { fail x11.Unavailable {} }
+    let .Some(geometry) = geometry else { fail x11.Unavailable {} }
+    // Input for a closed menu is dropped: toolkits map the same window again.
+    if attrs.map_state != MAP_STATE_VIEWABLE {
+        i.release(mut d)?
+        return
+    }
+    match input {
+        .Motion { x, y } => if i.desktop {
+            i.at = .Some(Point { x: x, y: y })
+            // Hovering must not move the real pointer over other windows.
+            if focused || i.buttons.len() > 0 {
+                let _ = i.move_onto_window(mut d, geometry, Point { x: x, y: y })?
+            }
+        } else {
+            i.motion(mut d, geometry, x, y)?
+        }
+        .Key { keysym, pressed } => i.key(mut d, keysym, pressed)?
+        .Button { button, pressed } => {
+            if i.desktop && !i.aim(mut d, geometry, pressed)? { return }
+            i.button(mut d, geometry, button, pressed)?
+        }
+        .ReleaseAll => ()
+    }
+}
+
+priv fn Injector.motion(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry, x: u32, y: u32) needs { std.os.Libc } fails { x11.Unavailable } {
+    if x >= geometry.width.to_u32() || y >= geometry.height.to_u32() || x > 32767 || y > 32767 {
+        fail x11.Unavailable {}
+    }
+    let at = x11.translate_to_root(mut d, i.window, x.to_i16(), y.to_i16())?
+    if !at.same_screen {
+        fail x11.Unavailable {}
+    }
+    let .Some(screen) = x11.get_geometry(mut d, d.root)? else { fail x11.Unavailable {} }
+    // The server would clamp an off-screen point onto a different pixel. Part of
+    // a window may hang off screen, so ignore the motion instead of failing.
+    i.astray = at.x < 0 || at.y < 0 ||
+        at.x.to_i32() >= screen.width.to_i32() || at.y.to_i32() >= screen.height.to_i32()
+    if i.astray {
+        return
+    }
+    let _ = i.send(mut d, MOTION, 0, at.x, at.y, mut x11.batch(), x11.batch())?
+}
+
+/// Where a point of the window is on screen. `.None` when it is outside the
+/// window, off screen or covered.
+priv fn Injector.uncovered_point(i: Injector, mut d: x11.Display, geometry: x11.Geometry, to: Point) -> Option<x11.Location> needs { std.os.Libc } fails { x11.Unavailable } {
+    if to.x >= geometry.width.to_u32() || to.y >= geometry.height.to_u32() || to.x > 32767 || to.y > 32767 {
+        return .None
+    }
+    let x = to.x.to_i16()
+    let y = to.y.to_i16()
+    let at = x11.translate_to_root(mut d, i.window, x, y)?
+    let .Some(screen) = x11.get_geometry(mut d, d.root)? else { fail x11.Unavailable {} }
+    if !at.same_screen || at.x < 0 || at.y < 0 ||
+        at.x.to_i32() >= screen.width.to_i32() || at.y.to_i32() >= screen.height.to_i32() {
+        return .None
+    }
+    // Follow the stacking order down to the window. A window manager may have
+    // put it inside a frame.
+    let child = at.child
+    let depth: u64 = 0
+    while child != i.window {
+        if child == 0 || depth >= MAX_DEPTH { return .None }
+        child = x11.translate(mut d, i.window, child, x, y)?.child
+        depth += 1
+    }
+    .Some(at)
+}
+
+/// Move the pointer to a point of the window, or leave it when the point cannot
+/// be reached. True when it moved.
+priv fn Injector.move_onto_window(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry, to: Point) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    let .Some(at) = i.uncovered_point(mut d, geometry, to)? else { return false }
+    let _ = i.send(mut d, MOTION, 0, at.x, at.y, mut x11.batch(), x11.batch())?
+    true
+}
+
+/// Bring the pointer to the consumer's position before a desktop click. False
+/// when a press must not be delivered; held input is then released.
+priv fn Injector.aim(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry, pressed: bool) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    let .Some(to) = i.at else {
+        i.release(mut d)?
+        return false
+    }
+    let moved = i.move_onto_window(mut d, geometry, to)?
+    // A release goes through even when a menu now covers the window.
+    if !pressed { return true }
+    if moved {
+        // The server may have clamped the pointer to another pixel.
+        let pointer = x11.query_pointer(mut d, i.window)?
+        if pointer.win_x.to_i32() == to.x.to_i32() && pointer.win_y.to_i32() == to.y.to_i32() { return true }
+    }
+    i.release(mut d)?
+    false
+}
+
+/// One input event, carrying the modifiers this transport holds. A server that
+/// lets XTEST keys set them, as Xorg does, gets the plain event. XWayland 26.1
+/// does not, and there the missing ones are locked around this event only.
+/// The event goes in one write with what has to come before and after it, so a
+/// kill cannot part them. Returns their replies.
+priv fn Injector.send(i: Injector, mut d: x11.Display, kind: u8, detail: u8, x: i16, y: i16, mut batch: x11.Batch, after: x11.Batch) -> Vec<std.bytes.Bytes> needs { std.os.Libc } fails { x11.Unavailable } {
+    let missing = i.missing_modifiers(mut d, kind, detail)?
+    i.send_locking(mut d, missing, kind, detail, x, y, mut batch, after)?
+}
+
+/// `send`, for a caller that has already asked which modifiers are missing.
+priv fn Injector.send_locking(i: Injector, mut d: x11.Display, missing: u8, kind: u8, detail: u8, x: i16, y: i16, mut batch: x11.Batch, after: x11.Batch) -> Vec<std.bytes.Bytes> needs { std.os.Libc } fails { x11.Unavailable } {
+    if missing != 0 { batch.lock(i.xkb, missing, missing) }
+    batch.input(d.root, i.xtest, kind, detail, x, y)
+    if missing != 0 { batch.lock(i.xkb, missing, 0) }
+    batch.append(after)
+    batch.send(mut d)?
+}
+
+/// The modifiers of our held keys that the server does not have in effect.
+/// Modifiers held or locked by anyone else are in effect, so never among them.
+/// Holding no modifier costs no request.
+priv fn Injector.missing_modifiers(i: Injector, mut d: x11.Display, kind: u8, detail: u8) -> u8 needs { std.os.Libc } fails { x11.Unavailable } {
+    let wanted: u8 = 0
+    for held in i.keys.view_of() {
+        // A key's own press does not yet carry its modifier.
+        if kind != KEY_PRESS || held.keycode != detail { wanted |= held.modifiers }
+    }
+    // Where XTEST sets modifiers, one that is not in effect is the keymap's
+    // choice, as with a layout toggle on Alt+Shift.
+    if wanted == 0 || i.xtest_sets { return 0 }
+    wanted & (x11.effective_modifiers(mut d, i.xkb)? ^ 0xffu8)
+}
+
+/// The modifiers a key stands for. The lock keys count as none: locking those
+/// would be a different key press. Shift is Shift even where the keymap lists
+/// the key under Lock, as some Caps Lock options do to the left one.
+priv fn Injector.modifiers_for(i: Injector, keyboard: x11.Keyboard, min_keycode: u8, keysym: u32, keycode: u8) -> u8 {
+    if i.xkb == 0 { return 0 }
+    if keysym == SHIFT_L || keysym == SHIFT_R { return 1 }
+    let found = x11.modifiers_of(keyboard.modifiers, keycode)
+    if found == 0 { return 0 }
+    // Lock is the second modifier.
+    let locks: u8 = 2
+    for keysym in [NUM_LOCK, SCROLL_LOCK] {
+        if level_zero(keyboard.map, min_keycode, keysym) is .Some(code) { locks |= x11.modifiers_of(keyboard.modifiers, code) }
+    }
+    found & (locks ^ 0xffu8)
+}
+
+/// Stop the server repeating a held key until it is released, by adding to
+/// `off`. A key that did not repeat is left as it is.
+priv fn Injector.hush(mut i: Injector, mut d: x11.Display, mut off: x11.Batch, n: u64) needs { std.os.Libc } fails { x11.Unavailable } {
+    let held = i.keys[n]
+    if held.hushed || !x11.repeats(mut d, held.keycode)? { return }
+    off.record(d.root, i.owner, i.names.atom(.Hushed, held.keycode))
+    off.repeat(held.keycode, false)
+    i.keys[n].hushed = true
+}
+
+/// Say that input is being lost, without flooding the log.
+priv fn Injector.ignored(mut i: Injector, what: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    if now < i.quiet_until { return }
+    i.quiet_until = now + WARN_EVERY_NS
+    std.sys.Stdio.eprintln("x11-bridge-agent: ignored a press of $what")
+}
+
+/// The keycode that produces `keysym` without modifiers.
+priv fn level_zero(map: x11.Keymap, min_keycode: u8, keysym: u32) -> Option<u8> {
+    if map.per == 0 || keysym == 0 {
+        return .None
+    }
+    let at: u64 = 0
+    while at < map.symbols.len() {
+        if map.symbols[at] == keysym {
+            let code = min_keycode.to_u64() + at / map.per
+            if code > 255 { return .None }
+            return .Some(code.to_u8())
+        }
+        at += map.per
+    }
+    .None
+}
+
+/// A character's keysym in the form keymaps use, or `.None` for one that does
+/// not stand for a character: Latin-1, the euro sign, or 0x01000000 + code point.
+priv fn character(keysym: u32) -> Option<u32> {
+    if (keysym >= 0x20 && keysym <= 0x7e) || (keysym >= 0xa0 && keysym <= 0xff) || keysym == 0x20ac { return .Some(keysym) }
+    if keysym < 0x01000000 || keysym > 0x0110ffff { return .None }
+    let point = keysym - 0x01000000
+    if point < 0x100 { return character(point) }
+    if point >= 0xd800 && point <= 0xdfff { return .None }
+    .Some(keysym)
+}
+
+/// The keycode to press for `keysym`, and whether it has to be mapped first.
+/// `.None` when it cannot be typed.
+priv fn Injector.keycode_for(mut i: Injector, mut d: x11.Display, keyboard: x11.Keyboard, keysym: u32) -> Option<(u8, bool)> needs { std.os.Libc } fails { x11.Unavailable } {
+    let min = d.min_keycode
+    // Our own first. One that reads empty stays listed, so that it is emptied
+    // at the end, and is mapped again when typed.
+    for n in 0..i.mapped.len() {
+        let m = i.mapped[n]
+        if m.keysym != keysym { continue }
+        let kept = x11.only_symbol(keyboard.map, min, m.keycode, keysym)
+        if kept || (x11.no_symbol(keyboard.map, min, m.keycode) && !keyboard.is_down(m.keycode)) {
+            let _ = i.mapped.remove(n) ?? m
+            i.mapped.push(m)
+            return .Some((m.keycode, !kept))
+        }
+    }
+    let typed = character(keysym)
+    if level_zero(keyboard.map, min, keysym) is .Some(code) {
+        // Another agent's mapping can vanish before the client looks it up.
+        if typed.is_none() || !x11.only_symbol(keyboard.map, min, code, keysym) ||
+            !x11.mapped_by_other(mut d, i.names.atom(.Mapped, code), i.owner)? { return .Some((code, false)) }
+    }
+    if typed.is_none() { return .None }
+    if i.mapped.len() < MAX_MAPPED && i.spare(keyboard, min) is .Some(code) {
+        i.mapped.push(Mapped { keysym: keysym, keycode: code })
+        return .Some((code, true))
+    }
+    for n in 0..i.mapped.len() {
+        let m = i.mapped[n]
+        // Not one that is down, or that something else has given a symbol.
+        if keyboard.is_down(m.keycode) ||
+            !(x11.only_symbol(keyboard.map, min, m.keycode, m.keysym) || x11.no_symbol(keyboard.map, min, m.keycode)) { continue }
+        let _ = i.mapped.remove(n) ?? m
+        i.mapped.push(Mapped { keysym: keysym, keycode: m.keycode })
+        return .Some((m.keycode, true))
+    }
+    .None
+}
+
+/// The highest keycode that stands for nothing, is not down and is not listed.
+priv fn Injector.spare(i: Injector, keyboard: x11.Keyboard, min_keycode: u8) -> Option<u8> {
+    let at: u64 = 256
+    while at > min_keycode.to_u64() {
+        at -= 1
+        let code = at.to_u8()
+        if !x11.no_symbol(keyboard.map, min_keycode, code) || keyboard.is_down(code) { continue }
+        let listed = false
+        for m in i.mapped.view_of() {
+            if m.keycode == code { listed = true }
+        }
+        if !listed { return .Some(code) }
+    }
+    .None
+}
+
+priv fn Injector.key(mut i: Injector, mut d: x11.Display, raw: u32, pressed: bool) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+    let keysym = character(raw) ?? raw
+    let found: Option<u64> = .None
+    for n in 0..i.keys.len() {
+        if i.keys[n].keysym == keysym { found = .Some(n) }
+    }
+    if found is .Some(n) {
+        let keycode = i.keys[n].keycode
+        if !pressed {
+            let after = x11.batch()
+            after.forget(d.root, i.names.atom(.Key, keycode))
+            if i.keys[n].hushed { i.add_unhush(mut after, d.root, keycode) }
+            let _ = i.send(mut d, KEY_RELEASE, keycode, 0, 0, mut x11.batch(), after)?
+            let _ = i.keys.remove(n) ?? Held { keysym: keysym, keycode: keycode, modifiers: 0, hushed: false }
+            return
+        }
+        // A press of a held key is the consumer repeating it. Where the server's
+        // own repeat would lose the modifiers, type it again instead.
+        // A hushed key has no other repeat, even once no modifier is missing.
+        if i.keys[n].modifiers == 0 && (i.keys[n].hushed || i.missing_modifiers(mut d, KEY_PRESS, keycode)? != 0) {
+            let off = x11.batch()
+            i.hush(mut d, mut off, n)?
+            let _ = i.send(mut d, KEY_RELEASE, keycode, 0, 0, mut off, x11.batch())?
+        }
+        let _ = i.send(mut d, KEY_PRESS, keycode, 0, 0, mut x11.batch(), x11.batch())?
+        return
+    }
+    if !pressed {
+        return
+    }
+    let keyboard = x11.keyboard(mut d)?
+    let .Some((keycode, map)) = i.keycode_for(mut d, keyboard, keysym)? else {
+        i.ignored("a key that cannot be typed")
+        return
+    }
+    // A key held elsewhere, perhaps left down by a killed agent, is not adopted.
+    if keyboard.is_down(keycode) {
+        i.ignored("a key that is already down")
+        return
+    }
+    let modifiers = i.modifiers_for(keyboard, d.min_keycode, keysym, keycode)
+    let alone = true
+    for held in i.keys.view_of() {
+        if held.modifiers != 0 { alone = false }
+    }
+    i.keys.push(Held { keysym: keysym, keycode: keycode, modifiers: modifiers, hushed: false })
+    // The server repeats a held key by itself, and a repeat would not get the
+    // modifiers that are locked around this press only.
+    let missing = i.missing_modifiers(mut d, KEY_PRESS, keycode)?
+    let before = x11.batch()
+    if modifiers == 0 && missing != 0 {
+        i.hush(mut d, mut before, i.keys.len() - 1)?
+    }
+    // A modifier pressed alone shows whether XTEST sets modifiers, unless it was
+    // already in effect. Judging each one again undoes a wrong reading.
+    let watch = modifiers != 0 && alone && !i.xwayland
+    if map {
+        // Recorded first, in the write that maps it, as for a held key.
+        before.record_mapped(d.root, i.owner, i.names.atom(.Mapped, keycode), keysym)
+        before.map(keycode, keysym)
+    }
+    before.record(d.root, i.owner, i.names.atom(.Key, keycode))
+    let after = x11.batch()
+    if watch {
+        before.state(i.xkb)
+        after.state(i.xkb)
+    }
+    let states = i.send_locking(mut d, missing, KEY_PRESS, keycode, 0, 0, mut before, after)?
+    if watch && states.len() == 2 && (x11.modifiers_in(states[0]) & modifiers) == 0 {
+        i.xtest_sets = (x11.modifiers_in(states[1]) & modifiers) != 0
+    }
+}
+
+priv fn Injector.button(mut i: Injector, mut d: x11.Display, geometry: x11.Geometry, button: protocol.Button, pressed: bool) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
+    let found: Option<u64> = .None
+    for n in 0..i.buttons.len() {
+        if i.buttons[n] == button { found = .Some(n) }
+    }
+    // A release of our own button goes through wherever the pointer is now: a
+    // menu opened by the press usually covers it.
+    if !pressed {
+        let .Some(n) = found else { return }
+        let after = x11.batch()
+        after.forget(d.root, i.names.atom(.Button, button))
+        let _ = i.send(mut d, BUTTON_RELEASE, button, 0, 0, mut x11.batch(), after)?
+        let _ = i.buttons.remove(n) ?? button
+        return
+    }
+    if i.astray {
+        return
+    }
+    // XTEST buttons follow the pointer, not keyboard focus. Require the pointer
+    // to be directly over the selected client or one of its children.
+    let pointer = x11.query_pointer(mut d, i.window)?
+    if !pointer.same_screen || pointer.win_x < 0 || pointer.win_y < 0 ||
+        pointer.win_x.to_i32() >= geometry.width.to_i32() || pointer.win_y.to_i32() >= geometry.height.to_i32() {
+        fail x11.Unavailable {}
+    }
+    let child = x11.query_pointer(mut d, d.root)?.child
+    let depth: u64 = 0
+    while child != i.window {
+        if child == 0 || depth >= MAX_DEPTH {
+            // Another window covers the pointer, such as an open menu. The
+            // press is dropped, as on a desktop.
+            i.release(mut d)?
+            return
+        }
+        child = x11.query_pointer(mut d, child)?.child
+        depth += 1
+    }
+    let before = x11.batch()
+    if found.is_none() {
+        // Held elsewhere, so not adopted.
+        if (pointer.mask & (1u16 << (7u16 + button.to_u16()))) != 0 {
+            i.ignored("a button that is already down")
+            return
+        }
+        i.buttons.push(button)
+        before.record(d.root, i.owner, i.names.atom(.Button, button))
+    }
+    let _ = i.send(mut d, BUTTON_PRESS, button, 0, 0, mut before, x11.batch())?
+}
+
+test "keysyms resolve at level zero only" {
+    let map = x11.Keymap { per: 2, symbols: [0x61u32, 0x41, 0x62, 0x42] }
+    assert level_zero(map, 8, 0x61) == .Some(8)
+    assert level_zero(map, 8, 0x62) == .Some(9)
+    assert level_zero(map, 8, 0x41).is_none()
+    assert level_zero(map, 8, 0).is_none()
+    assert level_zero(x11.Keymap { per: 0, symbols: [] }, 8, 0x61).is_none()
+}
+
+test "characters are Latin-1 or code points" {
+    assert character(0xe9) == .Some(0xe9)
+    assert character(0x010000e9) == .Some(0xe9)
+    assert character(0x010020ac) == .Some(0x010020ac)
+    assert character(0x20ac) == .Some(0x20ac)
+    assert character(0xffe1).is_none()
+    assert character(0x1f).is_none()
+    assert character(0x0100000a).is_none()
+    assert character(0x0100d800).is_none()
+    assert character(0x01110000).is_none()
+    assert character(0x1234567).is_none()
+}

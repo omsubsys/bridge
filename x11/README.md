@@ -1,0 +1,195 @@
+# x11-bridge
+
+The Blood workspace contains the SEAM v1 protocol and a Linux X11 agent.
+The agent lists windows on an authenticated local display and streams one
+window, with opt-in input, resize and plain-text clipboard. It can also launch
+installed applications and stream their windows.
+Keep existing deployments pinned until the [streaming requirements](#streaming)
+pass and release publishing resumes.
+
+## Test and build
+
+Run `sh scripts/test-blood-e2e.sh` with Docker on Linux ARM64 or x86-64.
+The image pins Blood 0.0.23, runs both packages' tests, checks and lint,
+and verifies that the agent is statically linked. The isolated Xvfb test
+checks catalogue output against xwininfo and `_NET_CLIENT_LIST`, and rejects invalid options and
+missing X authority.
+
+`sh scripts/test-hyprland.sh` checks the agent against a real Hyprland with
+xterm, GTK 3 and Chromium under XWayland. It needs an x86-64 Linux host with
+the virtual display and input drivers loaded (`sudo modprobe -a vkms uinput`).
+It also builds `wayland-bridge-agent` at the commit named in that script, installs
+it beside this agent and checks the two together on native `foot` windows. The
+Omarchy launchers there are stand-ins, without `uwsm-app` or systemd.
+Set `XWAYLAND=24.1.15-1` to run it against that xorg-xwayland release.
+
+To extract the binary for the Docker host architecture, run
+
+```sh
+id=$(docker create x11-bridge-blood-test)
+docker cp "$id:/usr/local/bin/x11-bridge-agent" .
+docker rm "$id"
+```
+
+On Linux, run `./x11-bridge-agent --display "$DISPLAY" > catalogue.bin`
+with the display owner's X authority. Only local displays (`:0`, `:0.0`) are
+supported; TCP displays are rejected. Stdout carries binary Hello and Window
+packets. Catalogue window identities are XIDs.
+
+Run `./x11-bridge-agent --display "$DISPLAY" --window XID` to stream one window.
+The consumer speaks on stdin. The server needs the Composite and DAMAGE
+extensions. Add `--allow-input` to accept keys, clicks and resize requests;
+this also needs XTEST.
+Plain-text clipboard sharing is offered too when the server has XFIXES.
+
+## Streaming
+
+The agent sends Hello with a fresh random generation and window identity 0. The
+consumer replies with the same generation and a supported set of capabilities,
+including capture. The window then has identity 1, whatever its XID.
+Generations and subscriptions are never reused.
+
+Each update is a Window followed by a full Frame. Unmapping sends Pause, and a
+later Window and Frame resume. Destroying the window ends the subscription, and
+EOF ends the transport; applications keep running. A consumer Pause stops
+capture, and Resume asks for a new frame. A malformed message, stale identity,
+unsupported direction or rejected input ends the transport. Text is limited to
+4096 bytes, packets to 32 MiB and consumer payloads to 1 MiB. Clipboard text is
+UTF-8 of up to 1 MiB, with no images, rich text or INCR transfers. Text from the
+consumer makes the agent own the X11 `CLIPBOARD` selection, and text another X11
+client copies is sent to the consumer.
+
+### Input limitations
+
+XTEST input is global, so **do not allow input while the desktop may be
+locked**. Keyboard input, and any input on a `--window` stream, needs focus on
+the selected window or one of its children. Before moving the pointer or pressing
+a button, the agent checks that the window is on top at that point. It accepts
+level-zero keysyms with explicit modifiers and buttons 1 to 5. A key or button
+already held elsewhere is not adopted: its press is ignored. Held input is
+released on pause, unmap, focus loss, protocol failure and EOF. Physical input,
+grabs by other applications, keyboard layouts and compositor policies still
+affect delivery.
+
+A character with no key in the keymap, sent as a Latin-1 keysym or as
+`0x01000000` plus its code point, is typed by giving it an unused keycode with
+ChangeKeyboardMapping, with its capital under Shift where a small letter has
+one. Up to 32 keycodes are kept until the stream ends, so that
+a slow client can still look a key up, then emptied; past that the least recently
+typed is reused. Every client on the display can read the characters so mapped.
+A root property names each mapped keycode, so the next agent that allows input
+empties what a killed one left. Any other key the keymap lacks, or one with no
+unused keycode left, is ignored and logged. Under XWayland the compositor owns
+the keymap and may replace it at any time.
+
+A keyboard grab by another client leaves the focus where it was, so injected
+keys go to the grabbing client: a screen locker, a launcher such as rofi, or a
+window manager. The agent releases held keys when a grab starts, but keeps held
+buttons, and does not reject later input. It cannot tell such a grab from the
+application's own: a GTK context menu and another client's override-redirect
+window can produce the same FocusOut (mode Grab, detail NonlinearVirtual), and
+X11 has no request that names the holder. A probe grab fails in both cases, and
+when it succeeds it sends focus events to the application.
+
+If the agent is killed or the X server fails, input cleanup is not guaranteed.
+What a killed agent held stays down, and a held key goes on repeating, until the
+next agent that allows input starts. That agent releases it and restores the
+repeat, even if a person at the desktop is holding the key then, until they
+press it again. For this, a root window property names each keycode only while
+it is held. Keycodes are never logged. A server that ran an agent without these
+records keeps what that one left until the X server restarts. Under XWayland the
+first agent that allows input also leaves `_SEAM_FIRST_KEY` on the root window,
+which tells any client that such an agent has run since the X server started,
+but nothing about what was typed.
+
+## Desktop applications
+
+`--desktop` operations use `DISPLAY`. When it is unset, as in most SSH logins,
+the agent takes the desktop variables from the user's systemd manager. `TOKEN` is
+32 hex digits chosen by the consumer; it marks the processes of one launch.
+
+| Operation | Result |
+| --- | --- |
+| `--desktop list` | One `ID<TAB>name` line per application |
+| `--desktop open TOKEN ID` | Reuses a running copy or launches one, then prints each window's XID |
+| `--desktop launch TOKEN ID` | Always launches, then prints each window's XID |
+| `--desktop watch TOKEN` | Prints the windows of an earlier launch |
+| `--desktop attach TOKEN XID` | Streams a window of that launch |
+| `--desktop attach-app TOKEN XID ID` | Also accepts a window of the running application |
+
+Printing continues until every window has closed or standard input closes.
+Launching needs `gio`, and `dbus-run-session` for D-Bus activated entries. The X
+server needs XRes 1.2. A click may land on an unfocused
+window; keys need focus, on the window or one of its children.
+
+Under Hyprland the agent uses `hyprctl` to resize windows, to raise a covered
+window before a click, to focus an unfocused one that is clicked, which may switch
+workspace, and to move one that hangs off its monitor back onto it.
+
+### Wayland windows
+
+A consumer that sets `X11_BRIDGE_WAYLAND=1` for an operation also gets Hyprland's
+native Wayland windows, such as Omarchy's Agent and Herdr terminals. Without it
+every operation behaves as above.
+
+| Line or operation | Meaning |
+| --- | --- |
+| `wl:N` | A Wayland window of this launch; `N` is the low 32 bits of its Hyprland address |
+| `dock-new` | First line of `open` for an `X-Omarchy-Dock-Click=new` entry: opening it again means another window |
+| `--desktop attach-app TOKEN wl:N ID` | Streams it with `wayland-bridge-agent` |
+| `choose`, then `agent<TAB>ID` lines | Omarchy has no default agent; nothing was launched |
+| `--desktop open-agent TOKEN APPID AGENTID` | Runs `omarchy-default-agent AGENTID`, then prints the windows |
+
+`attach-app` replaces itself with the `wayland-bridge-agent` installed in the
+same folder. It needs one that accepts `--pid`.
+
+A window belongs to a launch when its process carries the launch's mark. `open`
+also shows one already open window, the most recently focused, when its class is exactly the entry's
+`StartupWMClass` and, unless the class starts with `org.omarchy.`, its program is
+the entry's. An entry with `X-Omarchy-Dock-Click=new` always starts another, as
+it does from Omarchy's launcher.
+
+Terminal entries are those whose command runs `omarchy-agent`,
+`omarchy-launch-terminal`, `omarchy-launch-terminal-herdr`, `omarchy-launch-tui`,
+`omarchy-launch-or-focus-tui`, `omarchy-launch-floating-terminal-with-presentation`
+or `xdg-terminal-exec`. For these alone, the launch gets the user manager's
+environment instead of the SSH login's, no X11 toolkit overrides, and its
+standard error is kept to explain a window that never appears. A second copy of
+the agent relays it, keeping the latest and never more than 64 KiB, so the
+terminal neither blocks nor fills `XDG_RUNTIME_DIR`.
+
+`hyprctl` gets half a second while X11 windows may be waiting and two seconds for
+a terminal entry, is left alone for two seconds after it hangs, and is asked once
+more before a launch is given up on. If it will not list the windows before
+opening a terminal entry that could be reused, `open` fails rather than start a
+second copy. A login without `DISPLAY` takes the desktop's variables,
+`WAYLAND_DISPLAY` included, from the user manager, as it always has; a login with
+a display has no `WAYLAND_DISPLAY` added to its X11 launches.
+
+Chromium and Omarchy web apps each run in their own data directory under
+`$XDG_DATA_HOME/omarchy-launchpad`, because Chromium would otherwise hand the
+request to a browser that is already running. A running AppImage is found through
+its FUSE mount, which needs a kernel that reports `fuse_connection` in `fdinfo`.
+
+## Releases
+
+Push a tag that matches the version in `src/agent/package.blood`, such as
+`v0.1.0`, on a commit that is on `main`. A suffix, as in `v0.1.0-rc.1`, makes a
+pre-release. The Release workflow runs the end-to-end tests on ARM64 and x86-64,
+then publishes:
+
+- the tested static agents, `x11-bridge-agent-aarch64` and
+  `x11-bridge-agent-x86_64`
+- `THIRD-PARTY-NOTICES.txt`, with the licenses of the code in the agents
+- `glibc-source.tar`, the source of the glibc package they contain
+- a `.sha256` file for each of these
+
+Check that a file was built by this workflow with
+`gh attestation verify x11-bridge-agent-aarch64 --repo omsubsys/x11-bridge`.
+Running the workflow by hand builds and tests without publishing.
+
+## Protocol
+
+Run `cd src/protocol && blood test --release` with Blood 0.0.23.
+The tests decode and re-encode all 25 messages in the frozen
+`tests/fixtures/seam_v1.bin` corpus and check session behaviour.

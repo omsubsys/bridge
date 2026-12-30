@@ -1,0 +1,13 @@
+**
+!scripts/
+!scripts/Dockerfile.blood
+!scripts/clang-static
+!scripts/blood-tests.py
+!scripts/test-blood-e2e.sh
+!src/
+!src/**
+src/**/.blood/
+src/**/.blood/**
+!tests/
+!tests/fixtures/
+!tests/fixtures/**

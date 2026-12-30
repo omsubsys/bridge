@@ -1,0 +1,689 @@
+namespace stream
+
+const EVENT_FOCUS_OUT: u8 = 10
+// The FocusOut detail for focus that moved to a child of the window.
+const NOTIFY_INFERIOR: u8 = 2
+// The FocusOut mode for a keyboard grab, which leaves the focus where it was.
+const NOTIFY_GRAB: u8 = 1
+const EVENT_DESTROY: u8 = 17
+const EVENT_UNMAP: u8 = 18
+const EVENT_MAP: u8 = 19
+const EVENT_CONFIGURE: u8 = 22
+const EVENT_PROPERTY: u8 = 28
+// StructureNotify, FocusChange and PropertyChange.
+const WINDOW_EVENTS: u32 = 0x620000
+const FRAME_NS: u64 = 33000000
+/// Between looks at the focus, which cost a round trip while input is held. They
+/// wait while a frame is going out, when focus events tell.
+const FOCUS_NS: u64 = 10000000
+/// Output that has not moved for this long is no longer going out.
+const STALL_NS: u64 = 100000000
+/// How long queued input is handled before frames, signals and the end of input
+/// get a turn.
+const INPUT_NS: u64 = 10000000
+/// Failed captures in a row before giving up, about 5 seconds' worth. A window
+/// that keeps resizing can spoil many.
+const MAX_RACES: u32 = 150
+const DRAIN_NS: u64 = 2000000000
+const STDIN: i32 = 0
+const STDOUT: i32 = 1
+const POLLIN: i16 = 1
+const POLLOUT: i16 = 4
+const POLLRDHUP: i16 = 0x2000
+const F_GETFL: i32 = 3
+const F_SETFL: i32 = 4
+const O_NONBLOCK: i32 = 2048
+const EINTR: i32 = 4
+const EAGAIN: i32 = 11
+/// The only window identity this transport ever offers.
+const WINDOW: u64 = 1
+
+/// Why a stream ended with a failure, for the diagnostic on stderr.
+pub struct Stopped {
+    pub reason: str
+}
+
+/// A fresh random transport identity, never zero.
+pub fn new_generation() -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    let nonce = std.sys.Random.bytes(8)?
+    std.num.max(std.bytes.load_u64_le(nonce.view_of(), 0), 1)
+}
+
+/// Replacement characters can expand invalid UTF-8 beyond the wire limit.
+pub fn bounded_title(move title: str) -> str {
+    if title.len() <= protocol.MAX_TEXT {
+        return title
+    }
+    let at = std.text.floor_char_boundary(title, protocol.MAX_TEXT)
+    title[..at].clone()
+}
+
+/// What an accepted consumer packet asks the X server to do.
+priv enum Command {
+    Nothing
+    FetchClipboard
+    Copy(str)
+    Release
+    Resize { width: protocol.Side, height: protocol.Side }
+    Inject(protocol.Input)
+}
+
+priv struct Session {
+    generation: u64
+    offered: u32
+    accepted: u32
+    negotiated: bool
+    paused: bool
+    dirty: bool
+    /// Damage was reported and has not been acknowledged.
+    damaged: bool
+    closing: bool
+    failures: u32
+    last_capture: u64
+    out: std.bytes.Bytes
+    /// The newest X11 copy not yet queued. Older ones are superseded.
+    copied: Option<str>
+    /// Bytes of `out` already written. Consuming after each partial write
+    /// would move the rest of a large frame every time.
+    sent: u64
+}
+
+priv fn Session.send(mut s: Session, move message: protocol.Message) fails { protocol.Error } {
+    let window: u64 = if message is .Hello { .. } { 0 } else { WINDOW }
+    message.packet(s.generation, window)?.write(mut s.out)?
+}
+
+priv fn Session.destroy(mut s: Session) fails { protocol.Error } {
+    // A copy still waiting behind a frame would otherwise be lost.
+    if std.mem.take(mut s.copied) is .Some(text) {
+        s.send(protocol.Message.Clipboard(text.clone()))?
+    }
+    s.send(protocol.Message.Destroy)?
+    s.closing = true
+}
+
+/// Apply one consumer packet. Anything unexpected ends the transport.
+priv fn Session.receive(mut s: Session, packet: protocol.Packet) -> Command fails { protocol.Error } {
+    if packet.generation != s.generation {
+        fail .Invalid
+    }
+    let message = protocol.Message.decode(packet)?
+    if !s.negotiated {
+        let .Hello { capabilities } = message else { fail .Invalid }
+        if packet.window != 0 || (capabilities & protocol.CAP_CAPTURE) == 0 ||
+            (capabilities | s.offered) != s.offered {
+            fail .Invalid
+        }
+        s.accepted = capabilities
+        s.negotiated = true
+        // Start the consumer with whatever X11 clients already copied.
+        return if (capabilities & protocol.CAP_CLIPBOARD) != 0 { .FetchClipboard } else { .Nothing }
+    }
+    if packet.window != WINDOW {
+        fail .Invalid
+    }
+    match message {
+        .Pause => {
+            s.paused = true
+            .Release
+        }
+        .Resume => {
+            s.paused = false
+            s.dirty = true
+            .Nothing
+        }
+        .Resize { width, height } => {
+            if (s.accepted & protocol.CAP_RESIZE) == 0 || s.paused { fail .Invalid }
+            .Resize { width: width, height: height }
+        }
+        .Clipboard(text) => {
+            if (s.accepted & protocol.CAP_CLIPBOARD) == 0 { fail .Invalid }
+            // Guest text still waiting to be sent is older than this.
+            s.copied = .None
+            .Copy(text.clone())
+        }
+        .Input(input) => {
+            if (s.accepted & protocol.CAP_INPUT) == 0 || (s.paused && !(input is .ReleaseAll)) {
+                fail .Invalid
+            }
+            .Inject(input)
+        }
+        _ => fail .Invalid
+    }
+}
+
+priv fn Session.perform(mut s: Session, command: Command, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+    match command {
+        .Nothing => ()
+        .FetchClipboard => board.request(mut d, 0)?
+        .Copy(text) => board.set(mut d, text.clone())?
+        .Release => injector.release(mut d)?
+        .Resize { width, height } => if !injector.compositor.resize(mut d, window, width, height)? {
+            x11.resize_window(mut d, window, width, height)?
+        }
+        // Only negotiated when the injector was started with input allowed.
+        .Inject(input) => s.inject(input, mut d, capture, mut injector, mut board, window)?
+    }
+}
+
+/// Inject input after the X events that came before it. A focus loss still
+/// waiting to be read would otherwise release what was pressed after it.
+priv fn Session.inject(mut s: Session, input: protocol.Input, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+    s.handle_events(mut d, capture, mut injector, mut board, window)?
+    if s.closing || !injector.prepare(mut d, input)? { return }
+    x11.grab_server(mut d)?
+    defer {
+        let _ = x11.ungrab_server(mut d) catch {
+            x11.Unavailable { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not release the X server grab")
+        }
+    }
+    // Nothing else can change the focus now. A reply follows every earlier
+    // event, so after this round trip they have all arrived.
+    let _ = x11.get_input_focus(mut d)?
+    s.handle_events(mut d, capture, mut injector, mut board, window)?
+    if !s.closing { injector.apply_grabbed(mut d, input)? }
+}
+
+/// Consume the complete packets in `inbox`, in order, for a short while. True
+/// when some are left. Of several resizes in a row only the last one matters.
+priv fn Session.receive_all(mut s: Session, mut inbox: std.bytes.Bytes, eof: bool, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32, signals: i32) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+    let resize = Command.Nothing
+    let deadline = std.sys.Clock.now() + INPUT_NS
+    loop {
+        // A backlog of slow input must not delay the end of the stream.
+        if signalled(signals) { return false }
+        match protocol.scan(inbox.view_of(), eof, protocol.MAX_CLIPBOARD.to_u32())? {
+            .Ready { packet, consumed } => {
+                // A frame is far larger than a pipe holds: keep it moving while
+                // input is handled. The main loop sees to a consumer that left.
+                let left = false
+                s.flush() catch {
+                    std.os.Errno { .. } => { left = true }
+                }
+                if left || std.sys.Clock.now() >= deadline {
+                    s.perform(resize, mut d, capture, mut injector, mut board, window)?
+                    return true
+                }
+                inbox.consume(consumed)
+                let command = s.receive(packet)?
+                if !(command is .Resize { .. }) {
+                    s.perform(std.mem.replace(mut resize, .Nothing), mut d, capture, mut injector, mut board, window)?
+                    s.perform(command, mut d, capture, mut injector, mut board, window)?
+                } else {
+                    resize = command
+                }
+            }
+            .Empty | .Incomplete => {
+                s.perform(resize, mut d, capture, mut injector, mut board, window)?
+                return false
+            }
+        }
+    }
+}
+
+priv fn set_nonblocking(fd: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.Libc.fcntl(fd, F_GETFL, 0)?
+    let _ = std.os.Libc.fcntl(fd, F_SETFL, flags | O_NONBLOCK)?
+    flags
+}
+
+priv fn restore(fd: i32, flags: i32) needs { std.os.Libc } {
+    let _ = std.os.Libc.fcntl(fd, F_SETFL, flags) catch {
+        // The descriptor is already gone; there is nothing left to restore.
+        std.os.Errno { .. } => 0
+    }
+}
+
+/// Write as much pending output as the consumer will take without blocking.
+priv fn Session.flush(mut s: Session) needs { std.os.Libc } fails { std.os.Errno } {
+    while s.sent < s.out.len() {
+        let end = std.num.min(s.out.len(), s.sent + 1048576)
+        let written = std.os.Libc.write(STDOUT, s.out.view_range(s.sent, end)) catch {
+            std.os.Errno { code } => {
+                if code == EINTR { continue }
+                if code == EAGAIN { return }
+                fail std.os.Errno { code: code }
+            }
+        }
+        s.sent += written.to_u64()
+    }
+    s.out.clear()
+    s.sent = 0
+}
+
+/// A termination signal is waiting. It is left for the main loop to take.
+priv fn signalled(signals: i32) -> bool needs { std.os.Libc } {
+    let fds = std.os.poll_batch(signals, POLLIN)
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0) catch {
+        std.os.Errno { .. } => return false
+    }
+    fds.items[0].revents != 0
+}
+
+/// The other end of `fd` has closed, whatever is still to be read from it.
+priv fn hung_up(fd: i32) -> bool needs { std.os.Libc } {
+    let fds = std.os.poll_batch(fd, POLLRDHUP)
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0) catch {
+        std.os.Errno { .. } => return false
+    }
+    fds.items[0].revents != 0
+}
+
+/// Wait until the consumer, the X server or the capture timer needs attention.
+/// Returns true when standard input should be read.
+priv fn wait(socket: i32, signals: i32, pending: bool, timeout_ms: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let fds = std.os.poll_batch(STDIN, POLLIN)
+    fds.items[1] = std.os.PollFd { fd: socket, events: POLLIN, revents: 0 }
+    fds.items[2] = std.os.PollFd { fd: signals, events: POLLIN, revents: 0 }
+    let count: u64 = 3
+    if pending {
+        fds.items[3] = std.os.PollFd { fd: STDOUT, events: POLLOUT, revents: 0 }
+        count = 4
+    }
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), timeout_ms) catch {
+        std.os.Errno { code } => {
+            if code == EINTR { return false }
+            fail std.os.Errno { code: code }
+        }
+    }
+    fds.items[0].revents != 0
+}
+
+/// Wait only for the consumer to accept more output.
+priv fn wait_writable(signals: i32, timeout_ms: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let fds = std.os.poll_batch(STDOUT, POLLOUT)
+    fds.items[1] = std.os.PollFd { fd: signals, events: POLLIN, revents: 0 }
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), timeout_ms) catch {
+        std.os.Errno { code } => {
+            if code == EINTR { return }
+            fail std.os.Errno { code: code }
+        }
+    }
+}
+
+/// Read once from the consumer. Returns true at end of stream.
+priv fn fill(mut inbox: std.bytes.Bytes, mut scratch: std.bytes.Bytes) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let room = scratch.slice_mut(0, 65536)
+    let count = std.os.Libc.read(STDIN, mut room) catch {
+        std.os.Errno { code } => {
+            if code == EINTR || code == EAGAIN { return false }
+            fail std.os.Errno { code: code }
+        }
+    }
+    if count == 0i64 {
+        return true
+    }
+    inbox.push_bytes(scratch.view_range(0, count.to_u64()))
+    false
+}
+
+priv fn Session.handle_events(mut s: Session, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, mut board: clipboard.Clipboard, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+    let _ = x11.poll_events(mut d)?
+    for event in x11.take_events(mut d) {
+        let view = event.view_of()
+        let kind = x11.event_kind(view)
+        let wanted = (s.accepted & protocol.CAP_CLIPBOARD) != 0
+        if board.handle(mut d, view, wanted)? is .Some(text) {
+            s.copied = .Some(text.clone())
+        }
+        if kind == capture.damage_event {
+            // Acknowledged before the next capture: a round trip here would
+            // wait behind the drawing, between the writes of a frame.
+            s.damaged = true
+            s.dirty = true
+        } else if kind == EVENT_DESTROY && view.load_u32_le(8) == window {
+            injector.release(mut d)?
+            s.destroy()?
+            return
+        } else if kind == EVENT_FOCUS_OUT {
+            focus_out(mut d, mut injector, view)?
+        } else if kind == EVENT_UNMAP {
+            injector.release(mut d)?
+            if s.negotiated { s.send(protocol.Message.Pause)? }
+            s.dirty = true
+        } else if kind == EVENT_MAP || kind == EVENT_CONFIGURE || kind == EVENT_PROPERTY {
+            s.dirty = true
+        }
+    }
+}
+
+/// Release what a FocusOut takes away.
+priv fn focus_out(mut d: x11.Display, mut injector: inject.Injector, event: [u8]) needs { std.os.Libc } fails { x11.Unavailable } {
+    if event[1] == NOTIFY_INFERIOR { return }
+    // A grab takes the keys but not the pointer: a GTK menu takes one while the
+    // button that opened it is still held.
+    if event[8] == NOTIFY_GRAB {
+        injector.release_keys(mut d)?
+    } else {
+        injector.lose_focus(mut d)?
+    }
+}
+
+/// Release input for a focus loss that has already arrived, leaving every event
+/// queued. A capture waits for the server several times over, behind whatever it
+/// is drawing, and keys must not stay held until the last of those.
+priv fn heed_focus(mut d: x11.Display, mut injector: inject.Injector) needs { std.os.Libc } fails { x11.Unavailable } {
+    if !injector.holding() { return }
+    let _ = x11.poll_events(mut d)?
+    let events = x11.take_events(mut d)
+    for event in events.view_of() {
+        if x11.event_kind(event.view_of()) == EVENT_FOCUS_OUT { focus_out(mut d, mut injector, event.view_of())? }
+    }
+    x11.return_events(mut d, move events)
+}
+
+/// Append a Window and a Frame packet. The pixels are read straight into `out`,
+/// so without `.Ready` it can end in part of a packet.
+priv fn Session.queue_frame(mut s: Session, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, window: u32) -> x11.Shot<()> needs { std.os.Libc } fails { x11.Unavailable, protocol.Error } {
+    // The window can vanish between two requests; its DestroyNotify follows.
+    let .Some(title) = x11.window_title(mut d, window)? else { return .Hidden }
+    heed_focus(mut d, mut injector)?
+    // Little may come between measuring and reading: a resize there spoils the
+    // capture.
+    let view = match x11.measure(mut d, capture)? {
+        .Ready(found) => found
+        .Hidden => return .Hidden
+        .Gone => return .Gone
+        .TooLarge => return .TooLarge
+        .Raced => return .Raced
+    }
+    heed_focus(mut d, mut injector)?
+    s.send(protocol.Message.Window { width: protocol.side(view.width)?, height: protocol.side(view.height)?, title: bounded_title(title) })?
+    protocol.write_frame_start(mut s.out, s.generation, WINDOW, view.width, view.height)?
+    x11.shoot(mut d, capture, view, mut s.out)?
+}
+
+priv fn Session.capture(mut s: Session, mut d: x11.Display, capture: x11.Capture, mut injector: inject.Injector, window: u32) needs { std.os.Libc } fails { x11.Unavailable, protocol.Error, Stopped } {
+    // Before the capture, so that whatever it misses is reported again.
+    if s.damaged {
+        s.damaged = false
+        if !x11.acknowledge_damage(mut d, capture)? {
+            injector.release(mut d)?
+            s.destroy()?
+            return
+        }
+    }
+    let start = s.out.len()
+    match s.queue_frame(mut d, capture, mut injector, window)? {
+        .Ready(_) => {
+            s.dirty = false
+            s.failures = 0
+            return
+        }
+        .Hidden => {
+            s.out.truncate(start)
+            s.failures = 0
+        }
+        .Gone => {
+            s.out.truncate(start)
+            injector.release(mut d)?
+            s.destroy()?
+        }
+        .TooLarge => fail Stopped { reason: "window exceeds frame limit" }
+        .Raced => {
+            // Still dirty, so the next pass tries again.
+            s.out.truncate(start)
+            s.failures += 1
+            if s.failures >= MAX_RACES { fail x11.Unavailable {} }
+        }
+    }
+}
+
+/// Stream one window over stdin and stdout until EOF or its destruction.
+pub fn run(mut d: x11.Display, window: u32, generation: u64, mode: inject.Mode) needs { std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { x11.Unavailable, protocol.Error, std.os.Errno, Stopped } {
+    if window == d.root {
+        fail Stopped { reason: "select a client window, not the root" }
+    }
+    // Termination signals become a normal return, so held input is released.
+    // Declared before the release below so that it closes after it. Waits for
+    // the server watch them, and the consumer, from here on.
+    let watched: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Hup, std.sys.Signal.Int, std.sys.Signal.Quit]
+    let signals = std.sys.Signals.open(watched) catch {
+        std.sys.IoError { .. } => fail Stopped { reason: "cannot watch termination signals" }
+    }
+    let signal_fd = match std.sys.Signals.poll_fd(signals) {
+        .Some(fd) => fd.raw_fd()
+        .None => -1
+    }
+    defer {
+        let _ = std.sys.Signals.close(move signals) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not restore signal handling")
+        }
+    }
+    x11.watch_for_stop(mut d, signal_fd)
+    if x11.checked(mut d, x11.select_events(window, WINDOW_EVENTS))? != 0 {
+        fail Stopped { reason: "cannot watch the selected window" }
+    }
+    let capture = x11.start_capture(mut d, window)?
+    let allow_input = !(mode is .View)
+    let injector = if allow_input {
+        inject.start(mut d, window, mode is .Desktop)?
+    } else {
+        inject.disabled(window)
+    }
+    if mode is .Desktop { let _ = injector.compositor.fit(mut d, window)? }
+    let input_flags = set_nonblocking(STDIN)?
+    defer restore(STDIN, input_flags)
+    let output_flags = set_nonblocking(STDOUT)?
+    defer restore(STDOUT, output_flags)
+
+    let board = if allow_input {
+        clipboard.start(mut d)?
+    } else {
+        clipboard.disabled()
+    }
+    let offered = if !allow_input {
+        protocol.CAP_CAPTURE
+    } else if board.available() {
+        protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_RESIZE | protocol.CAP_CLIPBOARD
+    } else {
+        protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_RESIZE
+    }
+    let s = Session {
+        generation: generation
+        offered: offered
+        accepted: 0
+        negotiated: false
+        paused: false
+        dirty: true
+        damaged: false
+        closing: false
+        failures: 0
+        last_capture: 0
+        out: std.bytes.Bytes.new()
+        copied: .None
+        sent: 0
+    }
+    s.send(protocol.Message.Hello { capabilities: offered })?
+    let inbox = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.zeroed(65536)
+    // Release whatever is still held however the stream ends.
+    defer {
+        x11.stop(mut d)
+        let _ = injector.release(mut d) catch {
+            x11.Unavailable { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not release held input")
+        }
+        let _ = injector.unmap(mut d) catch {
+            x11.Unavailable { .. } => std.sys.Stdio.eprintln("x11-bridge-agent: could not restore the keymap")
+        }
+    }
+    let drain_deadline: u64 = 0
+    let focus_due: u64 = 0
+    // The output as last seen, and when it last changed.
+    let seen: u64 = 0
+    let moved: u64 = 0
+    // Input read and not yet handled, and whether the consumer has finished.
+    let backlog = false
+    let eof = false
+    // The consumer reads nothing more, but what it sent is still to be handled.
+    let deaf = false
+    loop {
+        let signal = std.sys.Signals.try_recv(signals) catch {
+            std.sys.IoError { .. } => fail Stopped { reason: "cannot read termination signals" }
+        }
+        if signal is .Some(_) { return }
+        s.flush() catch {
+            std.os.Errno { .. } => {
+                if !hung_up(STDIN) { fail Stopped { reason: "output transport closed" } }
+                deaf = true
+                x11.stop(mut d)
+            }
+        }
+        if deaf {
+            s.out.clear()
+            s.sent = 0
+        }
+        let now = std.sys.Clock.now()
+        if s.closing {
+            if s.out.len() == 0 { return }
+            if drain_deadline == 0 { drain_deadline = now + DRAIN_NS }
+            // Deliver terminal state when possible, but never hang on a stalled consumer.
+            if now >= drain_deadline {
+                fail Stopped { reason: "output transport stalled during shutdown" }
+            }
+        }
+        if !s.closing && s.out.len() == 0 {
+            if std.mem.take(mut s.copied) is .Some(text) {
+                s.send(protocol.Message.Clipboard(text.clone()))?
+                continue
+            }
+        }
+        // Every write moves this: `sent` grows, or the output is emptied.
+        if s.out.len() + s.sent != seen {
+            seen = s.out.len() + s.sent
+            moved = now
+        }
+        // Looking at the focus waits for the server, so not between the writes
+        // of a frame: a large one takes hundreds. A consumer that has stopped
+        // reading must not stop the looking.
+        if !s.closing && (s.out.len() == 0 || now >= moved + STALL_NS) && now >= focus_due {
+            focus_due = now + FOCUS_NS
+            injector.check_focus(mut d)?
+        }
+        // Capture only once earlier output has drained, so a slow consumer
+        // always receives the newest frame and never a backlog.
+        let wanted = s.negotiated && s.dirty && !s.paused && !s.closing && !deaf && s.out.len() == 0
+        if wanted && now >= s.last_capture + FRAME_NS {
+            // Anchor to the start so a slow capture never causes catch-up frames.
+            s.last_capture = now
+            s.capture(mut d, capture, mut injector, window)?
+            // Without a frame the next attempt waits from now, not from the
+            // start of this one, so a slow failing capture leaves input a turn.
+            if s.dirty { s.last_capture = std.sys.Clock.now() }
+            continue
+        }
+        let timeout: i32 = if d.has_events() || backlog {
+            0
+        } else if wanted {
+            ((s.last_capture + FRAME_NS - now) / 1000000 + 1).to_i32()
+        } else if injector.holding() {
+            // Notice focus loss quickly while something is held.
+            10
+        } else {
+            100
+        }
+        if s.closing {
+            // Nothing else is read now, so waiting on it would spin. Queued X
+            // events are never drained here, so they must not shorten the wait.
+            wait_writable(signal_fd, 100)?
+            continue
+        }
+        let readable = wait(d.socket(), signal_fd, s.out.len() > 0, timeout)?
+        if readable || backlog {
+            // Nothing more is read until what was read is handled, so a fast
+            // consumer waits instead of filling memory.
+            if !backlog { eof = fill(mut inbox, mut scratch)? }
+            backlog = s.receive_all(mut inbox, eof, mut d, capture, mut injector, mut board, window, signal_fd) catch {
+                protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked =>
+                    fail Stopped { reason: "invalid consumer message or unavailable capability" }
+                x11.Unavailable { .. } => fail Stopped { reason: "X11 request failed" }
+            }
+            if eof && !backlog { return }
+        }
+        s.handle_events(mut d, capture, mut injector, mut board, window)?
+    }
+}
+
+priv fn session() -> Session {
+    Session {
+        generation: 7
+        offered: protocol.CAP_CAPTURE
+        accepted: 0
+        negotiated: false
+        paused: false
+        dirty: false
+        damaged: false
+        closing: false
+        failures: 0
+        last_capture: 0
+        out: std.bytes.Bytes.new()
+        copied: .None
+        sent: 0
+    }
+}
+
+priv fn accepts(mut s: Session, move message: protocol.Message, generation: u64, window: u64) -> bool {
+    try {
+        let packet = message.packet(generation, window)?
+        let _ = s.receive(packet)?
+    } catch {
+        protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked => return false
+    }
+    true
+}
+
+test "consumer must open with a capture handshake for this generation" {
+    let capture = protocol.CAP_CAPTURE
+    let s = session()
+    assert !accepts(mut s, protocol.Message.Resume, 7, 1)
+    assert !accepts(mut s, protocol.Message.Hello { capabilities: capture }, 8, 0)
+    assert !accepts(mut s, protocol.Message.Hello { capabilities: 0 }, 7, 0)
+    assert !accepts(mut s, protocol.Message.Hello { capabilities: capture | protocol.CAP_INPUT }, 7, 0)
+    assert accepts(mut s, protocol.Message.Hello { capabilities: capture }, 7, 0)
+}
+
+test "pause and resume need window identity one" {
+    let s = session()
+    assert accepts(mut s, protocol.Message.Hello { capabilities: protocol.CAP_CAPTURE }, 7, 0)
+    assert !accepts(mut s, protocol.Message.Pause, 7, 2)
+    assert accepts(mut s, protocol.Message.Pause, 7, 1)
+    assert s.paused
+    assert accepts(mut s, protocol.Message.Resume, 7, 1)
+    assert !s.paused && s.dirty
+    assert !accepts(mut s, protocol.Message.Input(.ReleaseAll), 7, 1)
+    assert !accepts(mut s, protocol.Message.Resize { width: 1, height: 1 }, 7, 1)
+}
+
+test "input and resize need their negotiated capabilities" {
+    let all = protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_RESIZE
+    let release = protocol.Message.Input(.ReleaseAll)
+    let s = session()
+    s.offered = all
+    assert accepts(mut s, protocol.Message.Hello { capabilities: all }, 7, 0)
+    assert accepts(mut s, protocol.Message.Resize { width: 10, height: 10 }, 7, 1)
+    assert accepts(mut s, protocol.Message.Input(.Motion { x: 1, y: 1 }), 7, 1)
+    assert accepts(mut s, protocol.Message.Pause, 7, 1)
+    assert accepts(mut s, release, 7, 1)
+    assert !accepts(mut s, protocol.Message.Input(.Motion { x: 1, y: 1 }), 7, 1)
+    assert !accepts(mut s, protocol.Message.Resize { width: 10, height: 10 }, 7, 1)
+}
+
+test "clipboard text needs the negotiated capability" {
+    let s = session()
+    s.offered = protocol.CAP_CAPTURE | protocol.CAP_CLIPBOARD
+    assert accepts(mut s, protocol.Message.Hello { capabilities: protocol.CAP_CAPTURE }, 7, 0)
+    assert !accepts(mut s, protocol.Message.Clipboard("text"), 7, 1)
+    s.negotiated = false
+    assert accepts(mut s, protocol.Message.Hello { capabilities: s.offered }, 7, 0)
+    assert accepts(mut s, protocol.Message.Clipboard("text"), 7, 1)
+}
+
+test "titles stay within the wire limit on char boundaries" {
+    assert bounded_title("fixture") == "fixture"
+    let long = std.text.repeat("x", protocol.MAX_TEXT + 10)
+    assert bounded_title(long).len() == protocol.MAX_TEXT
+    let wide = std.text.repeat("窓", protocol.MAX_TEXT)
+    let bounded = bounded_title(wide)
+    assert bounded.len() <= protocol.MAX_TEXT
+    assert bounded.len() % 3 == 0
+}

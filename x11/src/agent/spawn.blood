@@ -1,0 +1,193 @@
+namespace spawn
+
+const MAX_OUTPUT: u64 = 1048576
+const SIGKILL: i32 = 9
+
+/// This process's environment as `KEY=VALUE` text. Entries that are not UTF-8
+/// cannot be passed on and are left out.
+pub fn environment() -> Vec<str> needs { std.sys.Env } {
+    let out = Vec.new<str>()
+    for entry in std.sys.Env.vars_bytes() {
+        let key = entry.key.to_str() catch { std.Malformed { .. } => continue }
+        let value = entry.value.to_str() catch { std.Malformed { .. } => continue }
+        out.push("$key=$value")
+    }
+    out
+}
+
+/// Set one variable, replacing any earlier value.
+pub fn set(mut env: Vec<str>, key: str, value: str) {
+    let prefix = "$key="
+    env.retain { entry => !entry.starts_with(prefix) }
+    env.push("$prefix$value")
+}
+
+priv fn start(argv: Vec<str>, env: Vec<str>, move output: std.sys.Stream, move errors: std.sys.Stream, timeout_ns: u64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.argv_command(argv)
+    command.env = .Some(env.clone())
+    std.sys.timeout(mut command, timeout_ns)
+    // This process's own stdin carries the stream protocol.
+    std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: move output
+        stderr: move errors
+        own_group: false
+        reset_sigpipe: true
+        detached: true
+    })?
+}
+
+/// Start a program in its own session and leave it running after this process
+/// ends. Returns its process ID.
+pub fn detach(argv: Vec<str>, env: Vec<str>) -> u32 needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = start(argv, env, .Null, .Null, 0)?
+    release(move child)?
+}
+
+/// Runs its arguments with standard error going through `relay`, this program,
+/// which writes to where standard error was. It takes no text but `argv`.
+const RELAY: str = "exec \"$$@\" 2> >(exec \"$$0\" --relay-log >&2 2>/dev/null)"
+const O_WRONLY: i32 = 1
+const O_TRUNC: i32 = 512
+/// The most the relay leaves in the file, and the most it keeps of what came
+/// before when it starts the file again.
+const RELAY_LIMIT: u64 = 65536
+const RELAY_KEPT: u64 = 16384
+
+priv fn relayed(argv: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let relay = std.sys.Process.self_path()?
+    let out: Vec<str> = ["bash", "--norc", "--noprofile", "-c", RELAY, relay.clone()]
+    for arg in argv { out.push(arg.clone()) }
+    out
+}
+
+/// Empty the file standard output is. Opening it does that; the descriptor is
+/// not wanted, and kept ones would use up the limit after some 50 MB.
+priv fn empty_output() needs { std.os.Libc } {
+    if (try std.os.Libc.open("/proc/self/fd/1", O_WRONLY | O_TRUNC, 0u32)) is .Ok(opened) {
+        std.os.close_quiet(move std.os.from_raw(opened))
+    }
+}
+
+/// Copy standard input to standard output, a file opened for appending, until
+/// every writer has closed it. The file never holds more than `RELAY_LIMIT`
+/// bytes and always ends with the latest, so a program left running for days
+/// cannot fill it, and never blocks or gets SIGPIPE.
+pub fn relay() needs { std.os.Libc } {
+    let room = std.bytes.Bytes.zeroed(4096)
+    let tail = std.bytes.Bytes.new()
+    let written: u64 = 0
+    loop {
+        let space = room.slice_mut(0, 4096)
+        let n = std.os.Libc.read(0, mut space) catch { std.os.Errno { .. } => break }
+        if n <= 0i64 { break }
+        let count = n.to_u64()
+        if written + count > RELAY_LIMIT {
+            empty_output()
+            let _ = try std.os.Libc.write(1, tail.view_of())
+            written = tail.len()
+        }
+        let _ = try std.os.Libc.write(1, room.view_range(0, count))
+        written += count
+        tail.push_bytes(room.view_range(0, count))
+        if tail.len() > RELAY_KEPT {
+            let kept = std.bytes.Bytes.new()
+            kept.push_bytes(tail.view_range(tail.len() - RELAY_KEPT, tail.len()))
+            tail = move kept
+        }
+    }
+}
+
+/// Like `detach`, with what standard error gets first appended to the file at
+/// `errors`.
+pub fn detach_logged(argv: Vec<str>, env: Vec<str>, errors: str) -> u32 needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = start(relayed(argv)?, env, .Null, .File { path: errors.clone(), append: true }, 0)?
+    release(move child)?
+}
+
+priv fn release(move child: std.sys.IoChild) -> u32 needs { std.sys.Process } fails { std.sys.IoError } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => pid
+        .Err(std.sys.IoDetachError { child: left, error }) => {
+            std.sys.IoChild.abort(move left)
+            fail error
+        }
+    }
+}
+
+/// Run a program to completion. True when it exited with status zero; `.None`
+/// when it was still running after `timeout_ns` and has been killed. Only that
+/// process is killed, not what it started.
+pub fn run(argv: Vec<str>, env: Vec<str>, timeout_ns: u64) -> Option<bool> needs { std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError } {
+    let child = start(argv, env, .Null, .Null, 0)?
+    wait_for(move child, timeout_ns)?
+}
+
+/// Like `run`, with what standard error gets first appended to the file at
+/// `errors`, from the program and what it starts.
+pub fn run_logged(argv: Vec<str>, env: Vec<str>, timeout_ns: u64, errors: str) -> Option<bool> needs { std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError } {
+    let child = start(relayed(argv)?, env, .Null, .File { path: errors.clone(), append: true }, 0)?
+    wait_for(move child, timeout_ns)?
+}
+
+priv fn wait_for(move child: std.sys.IoChild, timeout_ns: u64) -> Option<bool> needs { std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError } {
+    // The child has to be waited for on every path, so no `?` before that.
+    let finished = std.sys.IoChild.wait_within(mut child, timeout_ns) catch { std.sys.IoError { .. } => .None }
+    if finished.is_none() {
+        let _ = std.sys.ProcSys.kill(std.sys.IoChild.pid(child).to_i32(), SIGKILL)
+    }
+    let status = std.sys.IoChild.wait(move child)?
+    if finished.is_none() { return .None }
+    .Some(status is .Code { code: 0 })
+}
+
+/// Run a program and return its output, or `.None` when it failed. It is killed
+/// after `timeout_ns`; zero means no limit.
+pub fn capture(argv: Vec<str>, env: Vec<str>, timeout_ns: u64) -> Option<std.bytes.Bytes> needs { std.sys.Process } fails { std.sys.IoError } {
+    let ran = finish(argv, env, timeout_ns)?
+    if ran.succeeded { .Some(ran.output) } else { .None }
+}
+
+pub struct Finished {
+    /// It exited with status zero and all its output was read.
+    pub succeeded: bool
+    pub output: std.bytes.Bytes
+}
+
+/// Like `capture`, but keeps what a failed program printed.
+pub fn finish(argv: Vec<str>, env: Vec<str>, timeout_ns: u64) -> Finished needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = start(argv, env, .Capture, .Null, timeout_ns)?
+    let out = std.bytes.Bytes.new()
+    let complete = true
+    loop {
+        // Appends to `out`.
+        let count = std.sys.IoChild.read_stdout_some(mut child, mut out) catch {
+            std.sys.IoError { .. } => {
+                complete = false
+                break
+            }
+        }
+        if count == 0 { break }
+        // Keep draining past the limit so the child can finish.
+        if out.len() > MAX_OUTPUT {
+            complete = false
+            out.clear()
+        }
+    }
+    let clean = std.sys.IoChild.wait(move child)? is .Code { code: 0 }
+    Finished { succeeded: clean && complete, output: out }
+}
+
+/// Replace this process with a fresh copy of itself using `env`.
+pub fn restart(env: Vec<str>) needs { std.sys.ProcSys, std.sys.Process, std.sys.Env } fails { std.os.Errno, std.sys.IoError } {
+    let path = std.sys.Process.self_path()?
+    let argv: Vec<str> = [path.clone()]
+    for arg in std.os.args() { argv.push(arg.clone()) }
+    let _ = std.sys.ProcSys.execve(path, argv, env)?
+}
+
+test "setting a variable replaces only that variable" {
+    let env: Vec<str> = ["A=1", "AB=2", "A=3"]
+    set(mut env, "A", "4")
+    assert env == ["AB=2", "A=4"]
+}

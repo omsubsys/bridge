@@ -1,0 +1,123 @@
+namespace agent
+
+priv fn parse_window(text: str) -> Option<u32> {
+    let hex = text.starts_with("0x")
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = if hex { 2 } else { 0 }
+    if at >= bytes.len() {
+        return .None
+    }
+    let radix: u8 = if hex { 16 } else { 10 }
+    let value = std.bytes.parse_u64(bytes.view_of(), radix, mut at) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if at != bytes.len() || value > 0xffffffff {
+        return .None
+    }
+    .Some(value.to_u32())
+}
+
+priv fn work() -> u8 needs { std.sys.Host, std.sys.ProcSys, std.os.Libc } fails { x11.Unavailable, protocol.Error, std.sys.IoError, std.os.Errno, stream.Stopped } {
+    // A vanished consumer must surface as a write error, so cleanup still runs.
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--relay-log" {
+        spawn.relay()
+        return 0
+    }
+    if args.len() > 0 && args[0] == "--desktop" {
+        desktop.run(args.slice(1, args.len()))?
+        return 0
+    }
+    let display: Option<str> = .None
+    let window: Option<u32> = .None
+    let allow_input = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--display" && display.is_none() && i + 1 < args.len() {
+            i += 1
+            display = .Some(args[i].clone())
+        } else if arg == "--window" && window.is_none() && i + 1 < args.len() {
+            i += 1
+            window = parse_window(args[i])
+            if window.is_none() {
+                std.sys.Stdio.eprintln("x11-bridge-agent: invalid window identity")
+                return 1
+            }
+        } else if arg == "--allow-input" && !allow_input {
+            allow_input = true
+        } else {
+            std.sys.Stdio.eprintln("usage: x11-bridge-agent --display DISPLAY [--window XID [--allow-input]]")
+            return 1
+        }
+        i += 1
+    }
+    let .Some(display) = display else {
+        std.sys.Stdio.eprintln("x11-bridge-agent: explicit --display required")
+        return 1
+    }
+    if display.is_empty() || (allow_input && window.is_none()) || window == .Some(0) {
+        std.sys.Stdio.eprintln("x11-bridge-agent: invalid agent options")
+        return 1
+    }
+    if !x11.local_display(display) {
+        std.sys.Stdio.eprintln("x11-bridge-agent: display must be a local authenticated X11 address")
+        return 1
+    }
+    let .Some(d) = x11.open(display, window.is_none()) else {
+        std.sys.Stdio.eprintln("x11-bridge-agent: cannot open the authenticated display")
+        return 1
+    }
+    defer x11.close(mut d)
+    let generation = stream.new_generation()?
+    if window is .Some(target) {
+        stream.run(mut d, target, generation, if allow_input { .Focused } else { .View })?
+        return 0
+    }
+    let windows = x11.catalogue(mut d)?
+    let out = std.bytes.Bytes.new()
+    protocol.Message.Hello { capabilities: 0 }.packet(generation, 0)?.write(mut out)?
+    for w in windows.view_of() {
+        let message = protocol.Message.Window {
+            width: protocol.side(w.width.to_u32())?
+            height: protocol.side(w.height.to_u32())?
+            title: stream.bounded_title(w.title.clone())
+        }
+        message.packet(generation, w.id.to_u64())?.write(mut out)?
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+    0
+}
+
+priv fn report_failure(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("x11-bridge-agent: $reason")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        try {
+            work()?
+        } catch {
+            stream.Stopped { reason } => report_failure(reason)
+            x11.Unavailable { .. } => report_failure("X11 request failed")
+            std.sys.IoError { .. } => report_failure("output transport closed")
+            std.os.Errno { .. } => report_failure("system call failed")
+            protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked => report_failure("protocol error")
+        }
+    }
+}
+
+test "window identity accepts decimal and hex XIDs" {
+    assert parse_window("123") == .Some(123)
+    assert parse_window("0x1a2b") == .Some(0x1a2b)
+    assert parse_window("0xffffffff") == .Some(0xffffffff)
+    assert parse_window("0x100000000").is_none()
+    assert parse_window("0").is_some()
+    assert parse_window("").is_none()
+    assert parse_window("0x").is_none()
+    assert parse_window("12x").is_none()
+    assert parse_window("-1").is_none()
+    assert parse_window(" 1").is_none()
+}

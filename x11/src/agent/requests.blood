@@ -1,0 +1,330 @@
+namespace x11
+
+// Core, XTEST and XKB requests used to inject input into the selected window.
+
+const USE_CORE_KEYBOARD: u16 = 0x100
+
+@derive(Copy)
+pub struct Pointer {
+    pub same_screen: bool
+    pub child: u32
+    pub root_x: i16
+    pub root_y: i16
+    pub win_x: i16
+    pub win_y: i16
+    pub mask: u16
+}
+
+@derive(Copy)
+pub struct Location {
+    pub same_screen: bool
+    /// The mapped child of the destination window at this point, or 0.
+    pub child: u32
+    pub x: i16
+    pub y: i16
+}
+
+pub struct Keymap {
+    pub per: u64
+    pub symbols: Vec<u32>
+}
+
+/// Negotiate XTEST and return its major opcode.
+pub fn start_xtest(mut d: Display) -> u8 needs { std.os.Libc } fails { Unavailable } {
+    let xtest = query_extension(mut d, "XTEST")?
+    let packet = std.bytes.Bytes.with_capacity(8)
+    packet.push_byte(xtest.major)
+    packet.push_byte(0)
+    packet.push_u16_le(2)
+    packet.push_byte(2)
+    packet.push_byte(0)
+    packet.push_u16_le(2)
+    let .Some(_) = call(mut d, packet)? else { fail Unavailable {} }
+    xtest.major
+}
+
+/// Requests sent in one write and answered in one round trip.
+pub struct Batch {
+    priv bytes: std.bytes.Bytes
+    priv count: u16
+}
+
+pub fn batch() -> Batch {
+    Batch { bytes: std.bytes.Bytes.new(), count: 0 }
+}
+
+pub fn Batch.add(mut b: Batch, request: std.bytes.Bytes) {
+    b.bytes.push_bytes(request.view_of())
+    b.count += 1
+}
+
+pub fn Batch.append(mut b: Batch, other: Batch) {
+    b.bytes.push_bytes(other.bytes.view_of())
+    b.count += other.count
+}
+
+/// XTEST FakeInput. `kind` is a core event code; motion uses absolute root
+/// coordinates.
+pub fn Batch.input(mut b: Batch, root: u32, xtest: u8, kind: u8, detail: u8, x: i16, y: i16) {
+    b.add(fake_input_request(root, xtest, kind, detail, x, y))
+}
+
+/// Lock or unlock `modifiers`, which must be ones not otherwise in effect.
+pub fn Batch.lock(mut b: Batch, xkb: u8, modifiers: u8, values: u8) {
+    b.add(lock_modifiers_request(xkb, modifiers, values))
+}
+
+/// Ask for the modifier state; `modifiers_in` reads the reply.
+pub fn Batch.state(mut b: Batch, xkb: u8) {
+    b.add(state_request(xkb))
+}
+
+/// Send everything, and return the replies in order. Any error fails.
+pub fn Batch.send(mut b: Batch, mut d: Display) -> Vec<std.bytes.Bytes> needs { std.os.Libc } fails { Unavailable } {
+    let replies = Vec.new<std.bytes.Bytes>()
+    if b.count == 0 { return replies }
+    let fence = get_input_focus_request()
+    b.bytes.push_bytes(fence.view_of())
+    // The last number is the fence's.
+    for _ in 0..b.count { let _ = bump_sequence(mut d) }
+    let last = bump_sequence(mut d)
+    write_all_raw(mut d, b.bytes.view_of())?
+    let failed = false
+    loop {
+        let .Some(reply) = next_packet(mut d, true)? else { fail Unavailable {} }
+        let kind = reply.byte(0)
+        let sequence = std.bytes.load_u16_le(reply.view_of(), 2)
+        if kind == 0u8 {
+            if sequence == last { fail Unavailable {} }
+            failed = true
+        } else if kind == 1u8 {
+            if sequence == last { break }
+            replies.push(reply)
+        } else {
+            d.events.push(reply)
+        }
+    }
+    if failed { fail Unavailable {} }
+    replies
+}
+
+/// Whether the server is XWayland, 23.1 or later, which names itself with an
+/// extension.
+pub fn is_xwayland(mut d: Display) -> bool needs { std.os.Libc } {
+    let _ = query_extension(mut d, "XWAYLAND") catch {
+        Unavailable { .. } => return false
+    }
+    true
+}
+
+/// XWayland 26.1 and later leave the modifiers to the Wayland compositor: a
+/// modifier key sent through XTEST arrives but changes no state. XKB can still
+/// lock a modifier, so these requests bracket one input event with a lock.
+/// Returns XKB's major opcode, or 0 on a server without XKB.
+pub fn start_xkb(mut d: Display) -> u8 needs { std.os.Libc } {
+    enable_xkb(mut d) catch {
+        Unavailable { .. } => 0u8
+    }
+}
+
+priv fn enable_xkb(mut d: Display) -> u8 needs { std.os.Libc } fails { Unavailable } {
+    let xkb = query_extension(mut d, "XKEYBOARD")?
+    let packet = std.bytes.Bytes.with_capacity(8)
+    packet.push_byte(xkb.major)
+    packet.push_byte(0)
+    packet.push_u16_le(2)
+    packet.push_u16_le(1)
+    packet.push_u16_le(0)
+    let .Some(reply) = call(mut d, packet)? else { fail Unavailable {} }
+    if reply.byte(1) == 0u8 { fail Unavailable {} }
+    xkb.major
+}
+
+priv fn state_request(xkb: u8) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.with_capacity(8)
+    packet.push_byte(xkb)
+    packet.push_byte(4)
+    packet.push_u16_le(2)
+    packet.push_u16_le(USE_CORE_KEYBOARD)
+    packet.push_u16_le(0)
+    packet
+}
+
+/// The modifiers in effect, however they came to be.
+pub fn modifiers_in(reply: std.bytes.Bytes) -> u8 {
+    reply.byte(8)
+}
+
+pub fn effective_modifiers(mut d: Display, xkb: u8) -> u8 needs { std.os.Libc } fails { Unavailable } {
+    let .Some(reply) = call(mut d, state_request(xkb))? else { fail Unavailable {} }
+    modifiers_in(reply)
+}
+
+/// The keycodes that stand for each of the eight modifiers.
+pub struct ModifierMap {
+    pub per: u64
+    pub keycodes: std.bytes.Bytes
+}
+
+priv fn parse_modifiers(reply: std.bytes.Bytes) -> ModifierMap fails { Unavailable } {
+    let per = reply.byte(1).to_u64()
+    if reply.len() < 32 + 8 * per { fail Unavailable {} }
+    let keycodes = std.bytes.Bytes.new()
+    keycodes.push_bytes(reply.view_range(32, 32 + 8 * per))
+    ModifierMap { per: per, keycodes: keycodes }
+}
+
+/// Whether the server repeats this key while it is held.
+pub fn repeats(mut d: Display, keycode: u8) -> bool needs { std.os.Libc } fails { Unavailable } {
+    let .Some(reply) = call(mut d, request(103, 0, []))? else { fail Unavailable {} }
+    if reply.len() < 52 { fail Unavailable {} }
+    (reply.byte(20 + (keycode / 8).to_u64()) & (1u8 << (keycode % 8))) != 0
+}
+
+/// The modifier bits a keycode stands for.
+pub fn modifiers_of(map: ModifierMap, keycode: u8) -> u8 {
+    let bits: u8 = 0
+    for n in 0..8 * map.per {
+        if map.keycodes.byte(n) == keycode { bits |= 1u8 << (n / map.per).to_u8() }
+    }
+    bits
+}
+
+/// XkbLatchLockState: set the locks in `affect` to `values`.
+priv fn lock_modifiers_request(xkb: u8, affect: u8, values: u8) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.zeroed(16)
+    packet.set(0, xkb)
+    packet.set(1, 5)
+    packet.put_u16_le(2, 4)
+    packet.put_u16_le(4, USE_CORE_KEYBOARD)
+    packet.set(6, affect)
+    packet.set(7, values)
+    packet
+}
+
+priv fn fake_input_request(root: u32, xtest: u8, kind: u8, detail: u8, x: i16, y: i16) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.zeroed(36)
+    packet.set(0, xtest)
+    packet.set(1, 2)
+    packet.put_u16_le(2, 9)
+    packet.set(4, kind)
+    packet.set(5, detail)
+    packet.put_u32_le(12, root)
+    packet.put_u16_le(24, x.to_u16())
+    packet.put_u16_le(26, y.to_u16())
+    packet
+}
+
+pub fn grab_server(mut d: Display) needs { std.os.Libc } fails { Unavailable } {
+    if checked(mut d, request(36, 0, []))? != 0 {
+        fail Unavailable {}
+    }
+}
+
+pub fn ungrab_server(mut d: Display) needs { std.os.Libc } fails { Unavailable } {
+    if checked(mut d, request(37, 0, []))? != 0 {
+        fail Unavailable {}
+    }
+}
+
+/// The parent of a window: 0 for the root, `.None` when the window is gone.
+pub fn parent_window(mut d: Display, window: u32) -> Option<u32> needs { std.os.Libc } fails { Unavailable } {
+    let .Some(reply) = call(mut d, query_tree_request(window))? else { return .None }
+    if reply.len() < 32 {
+        fail Unavailable {}
+    }
+    .Some(std.bytes.load_u32_le(reply.view_of(), 12))
+}
+
+pub fn query_pointer(mut d: Display, window: u32) -> Pointer needs { std.os.Libc } fails { Unavailable } {
+    let .Some(reply) = call(mut d, request(38, 0, [window]))? else { fail Unavailable {} }
+    let view = reply.view_of()
+    if view.len() < 32 {
+        fail Unavailable {}
+    }
+    Pointer {
+        same_screen: view[1] != 0
+        child: std.bytes.load_u32_le(view, 12)
+        root_x: std.bytes.load_u16_le(view, 16).to_i16()
+        root_y: std.bytes.load_u16_le(view, 18).to_i16()
+        win_x: std.bytes.load_u16_le(view, 20).to_i16()
+        win_y: std.bytes.load_u16_le(view, 22).to_i16()
+        mask: std.bytes.load_u16_le(view, 24)
+    }
+}
+
+/// Translate window coordinates into root coordinates.
+pub fn translate_to_root(mut d: Display, window: u32, x: i16, y: i16) -> Location needs { std.os.Libc } fails { Unavailable } {
+    translate(mut d, window, d.root, x, y)?
+}
+
+/// Translate coordinates from one window to another.
+pub fn translate(mut d: Display, window: u32, into: u32, x: i16, y: i16) -> Location needs { std.os.Libc } fails { Unavailable } {
+    let packet = std.bytes.Bytes.with_capacity(16)
+    packet.push_byte(40)
+    packet.push_byte(0)
+    packet.push_u16_le(4)
+    packet.push_u32_le(window)
+    packet.push_u32_le(into)
+    packet.push_u16_le(x.to_u16())
+    packet.push_u16_le(y.to_u16())
+    let .Some(reply) = call(mut d, packet)? else { fail Unavailable {} }
+    let view = reply.view_of()
+    if view.len() < 32 {
+        fail Unavailable {}
+    }
+    Location {
+        same_screen: view[1] != 0
+        child: std.bytes.load_u32_le(view, 8)
+        x: std.bytes.load_u16_le(view, 12).to_i16()
+        y: std.bytes.load_u16_le(view, 14).to_i16()
+    }
+}
+
+/// What a key press needs to know about the keyboard.
+pub struct Keyboard {
+    pub map: Keymap
+    pub modifiers: ModifierMap
+    priv down: std.bytes.Bytes
+}
+
+/// The keycode is down anywhere on the server, whoever pressed it.
+pub fn Keyboard.is_down(k: Keyboard, keycode: u8) -> bool {
+    (k.down.byte(8 + (keycode / 8).to_u64()) & (1u8 << (keycode % 8))) != 0
+}
+
+pub fn keyboard(mut d: Display) -> Keyboard needs { std.os.Libc } fails { Unavailable } {
+    if d.max_keycode < d.min_keycode || d.max_keycode - d.min_keycode == 255 {
+        fail Unavailable {}
+    }
+    let count = d.max_keycode - d.min_keycode + 1
+    let mapping = std.bytes.Bytes.with_capacity(8)
+    mapping.push_byte(101)
+    mapping.push_byte(0)
+    mapping.push_u16_le(2)
+    mapping.push_byte(d.min_keycode)
+    mapping.push_byte(count)
+    mapping.push_u16_le(0)
+    let queries = batch()
+    queries.add(mapping)
+    queries.add(request(119, 0, []))
+    queries.add(request(44, 0, []))
+    let replies = queries.send(mut d)?
+    if replies.len() != 3 || replies[0].len() < 32 || replies[2].len() < 40 { fail Unavailable {} }
+    let per = replies[0].byte(1).to_u64()
+    let total = (replies[0].len() - 32) / 4
+    let symbols = Vec.with_capacity<u32>(total)
+    for i in 0..total {
+        symbols.push(std.bytes.load_u32_le(replies[0].view_of(), 32 + i * 4))
+    }
+    let down = std.bytes.Bytes.new()
+    down.push_bytes(replies[2].view_of())
+    Keyboard { map: Keymap { per: per, symbols: symbols }, modifiers: parse_modifiers(replies[1])?, down: down }
+}
+
+/// ConfigureWindow with a new width and height.
+pub fn resize_window(mut d: Display, window: u32, width: u32, height: u32) needs { std.os.Libc } fails { Unavailable } {
+    if checked(mut d, request(12, 0, [window, 0xc, width, height]))? != 0 {
+        fail Unavailable {}
+    }
+}
