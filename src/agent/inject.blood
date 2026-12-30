@@ -81,6 +81,13 @@ pub struct Injector {
     /// Where the consumer's pointer is. Only desktop transports keep it.
     priv at: Option<Point>
     pub compositor: hyprland.Compositor
+    /// The window is override-redirect, such as a menu: it never takes focus.
+    priv popup: bool
+    /// A popup that is no menu, which takes no keys and is not hovered.
+    priv tooltip: bool
+    /// XRes's opcode and the popup's process, or zeros for other windows.
+    priv res: u8
+    priv pid: u32
     /// Until then a press does not wait for focus.
     priv no_wait_until: u64
     /// Until then an ignored press is not reported again.
@@ -89,7 +96,7 @@ pub struct Injector {
 
 /// An injector for view-only streams. It never holds anything.
 pub fn disabled(window: u32) -> Injector {
-    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, xwayland: false, owner: 0, names: x11.no_names(), keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), no_wait_until: 0, quiet_until: 0 }
+    Injector { window: window, xtest: 0, xkb: 0, xtest_sets: false, xwayland: false, owner: 0, names: x11.no_names(), keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: false, at: .None, compositor: hyprland.absent(), popup: false, tooltip: false, res: 0, pid: 0, no_wait_until: 0, quiet_until: 0 }
 }
 
 pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs { std.sys.Env, std.os.Libc } fails { x11.Unavailable } {
@@ -100,11 +107,27 @@ pub fn start(mut d: x11.Display, window: u32, desktop: bool) -> Injector needs {
     let names = x11.recover_input(mut d, xtest, owner)?
     let xwayland = x11.is_xwayland(mut d)
     if xwayland { x11.spend_first_key(mut d, xtest)? }
-    Injector { window: window, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: xwayland, owner: owner, names: names, keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0 }
+    let popup = if x11.get_window_attributes(mut d, window)? is .Some(attrs) { attrs.override_redirect != 0u8 } else { false }
+    let res: u8 = 0
+    let pid: u32 = 0
+    if popup {
+        // Without XRes 1.2 a popup belongs to no process and takes no keys.
+        res = x11.start_res(mut d) catch {
+            x11.Unavailable { .. } => 0u8
+        }
+        if res != 0 { pid = x11.owner_pid(mut d, res, window)? ?? 0 }
+    }
+    let tooltip = popup && x11.is_tooltip(mut d, window)?
+    Injector { window: window, popup: popup, tooltip: tooltip, res: res, pid: pid, xtest: xtest, xkb: xkb, xtest_sets: false, xwayland: xwayland, owner: owner, names: names, keys: Vec.new<Held>(), mapped: Vec.new<Mapped>(), buttons: Vec.new<protocol.Button>(), astray: false, desktop: desktop, at: .None, compositor: hyprland.connect(), no_wait_until: 0, quiet_until: 0 }
 }
 
 pub fn Injector.holding(i: Injector) -> bool {
     i.keys.len() > 0 || i.buttons.len() > 0
+}
+
+/// A popup gets no FocusOut, so what it holds has to be looked after by asking.
+pub fn Injector.holding_popup(i: Injector) -> bool {
+    i.popup && i.holding()
 }
 
 pub fn Injector.release(mut i: Injector, mut d: x11.Display) needs { std.os.Libc } fails { x11.Unavailable } {
@@ -168,17 +191,45 @@ pub fn Injector.check_focus(mut i: Injector, mut d: x11.Display) needs { std.os.
     // Focus that was only slow is waited for again. Its event wakes the caller.
     if i.no_wait_until != 0 && i.has_focus(mut d)? { i.no_wait_until = 0 }
     let needed = if i.desktop { i.keys.len() > 0 } else { i.holding() }
-    if needed && !i.has_focus(mut d)? {
+    if needed && !i.may_type(mut d)? {
         i.lose_focus(mut d)?
     }
 }
 
-/// Keyboard focus is on the window or inside it: toolkits such as GTK focus a
-/// child of their window. A window that vanishes during the walk does not count.
+/// Keyboard focus is on the window or inside it.
 priv fn Injector.has_focus(i: Injector, mut d: x11.Display) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    let windows = Vec.new<u32>()
+    windows.push(i.window)
+    focus_within(mut d, windows)?
+}
+
+/// Keys reach the window. A popup leaves the focus on the window that opened
+/// it, so for one the focus may be in what WM_TRANSIENT_FOR says it belongs to:
+/// the menus it came from and their ordinary window. Without that hint, only in
+/// the window that had the focus when the popup appeared. Another window of the
+/// same process, such as a password dialog, is not typed into. A tooltip never
+/// takes keys.
+priv fn Injector.may_type(i: Injector, mut d: x11.Display) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
+    if i.tooltip { return false }
+    if i.has_focus(mut d)? { return true }
+    if i.pid == 0 { return false }
+    let windows = Vec.new<u32>()
+    if x11.transient_for(mut d, i.window)? != 0 {
+        windows = x11.owner_chain(mut d, i.res, i.window)?
+    } else {
+        let opener = x11.opener(mut d, i.res, i.window)?
+        if opener != 0 { windows.push(opener) }
+    }
+    !windows.is_empty() && focus_within(mut d, windows)?
+}
+
+/// Keyboard focus is on one of `windows` or inside it: toolkits such as GTK
+/// focus a child of their window. A window that vanishes during the walk does
+/// not count.
+priv fn focus_within(mut d: x11.Display, windows: Vec<u32>) -> bool needs { std.os.Libc } fails { x11.Unavailable } {
     let at = x11.get_input_focus(mut d)?
     let depth: u64 = 0
-    while at != i.window {
+    while !windows.contains(at) {
         // 0 is None and 1 is PointerRoot.
         if at <= 1 || at == d.root || depth >= MAX_DEPTH { return false }
         let .Some(parent) = x11.parent_window(mut d, at)? else { return false }
@@ -194,7 +245,8 @@ pub fn Injector.prepare(mut i: Injector, mut d: x11.Display, input: protocol.Inp
         i.release(mut d)?
         return false
     }
-    if i.desktop && i.buttons.is_empty() && i.compositor.present() {
+    // Raising or focusing a popup would close it.
+    if i.desktop && !i.popup && i.buttons.is_empty() && i.compositor.present() {
         if input is .Button { button, pressed } {
             // Buttons 4 and 5 scroll.
             if pressed && button <= 3 { i.present(mut d)? }
@@ -241,7 +293,13 @@ priv fn pause(ms: i32) needs { std.os.Libc } {
 /// before it. Closing the connection drops the grab.
 pub fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: protocol.Input) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { x11.Unavailable } {
     let focused = i.has_focus(mut d)?
-    if !focused && (!i.desktop || input is .Key { .. }) {
+    // A popup's motion is judged below, by the same rule as its keys.
+    let refused = if input is .Key { .. } {
+        !i.may_type(mut d)?
+    } else {
+        !focused && !i.desktop && !(i.popup && input is .Motion { .. })
+    }
+    if refused {
         i.lose_focus(mut d)?
         return
     }
@@ -255,7 +313,13 @@ pub fn Injector.apply_grabbed(mut i: Injector, mut d: x11.Display, input: protoc
         return
     }
     match input {
-        .Motion { x, y } => if i.desktop {
+        .Motion { x, y } => if i.popup {
+            if i.desktop { i.at = .Some(Point { x: x, y: y }) }
+            // Menus highlight, and open submenus, under a pointer that hovers.
+            if (i.desktop && i.buttons.len() > 0) || i.may_type(mut d)? {
+                let _ = i.move_onto_window(mut d, geometry, Point { x: x, y: y })?
+            }
+        } else if i.desktop {
             i.at = .Some(Point { x: x, y: y })
             // Hovering must not move the real pointer over other windows.
             if focused || i.buttons.len() > 0 {
