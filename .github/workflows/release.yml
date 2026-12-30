@@ -1,19 +1,19 @@
-name: Release
+name: X11 release
 
 on:
   push:
-    tags: ['v*']
+    tags: ['x11-v*']
   # Builds and tests without publishing.
   workflow_dispatch:
   pull_request:
     paths:
       - .github/workflows/release.yml
-      - scripts/Dockerfile.blood
-      - scripts/check-release-tag.sh
-      - scripts/release-notices.sh
-      - scripts/test-blood-e2e.sh
-      - scripts/test-check-release-tag.sh
-      - LICENSE
+      - x11/scripts/Dockerfile.blood
+      - x11/scripts/check-release-tag.sh
+      - x11/scripts/release-notices.sh
+      - x11/scripts/test-blood-e2e.sh
+      - x11/scripts/test-check-release-tag.sh
+      - x11/LICENSE
 
 permissions:
   contents: read
@@ -28,9 +28,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: sh scripts/test-check-release-tag.sh
+      - run: sh x11/scripts/test-check-release-tag.sh
       - if: github.event_name == 'push'
-        run: sh scripts/check-release-tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"
+        run: sh x11/scripts/check-release-tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"
 
   build:
     name: Agent (${{ matrix.arch }})
@@ -49,7 +49,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build and test
-        run: sh scripts/test-blood-e2e.sh
+        run: sh x11/scripts/test-blood-e2e.sh
       - name: Extract the tested agent
         env:
           AGENT: x11-bridge-agent-${{ matrix.arch }}
@@ -60,7 +60,7 @@ jobs:
           docker rm "$container"
           (cd "$AGENT" && sha256sum "$AGENT" > "$AGENT.sha256")
           # This container has network access, so it only gets its own folder.
-          sh scripts/release-notices.sh notices
+          sh x11/scripts/release-notices.sh notices
           for file in THIRD-PARTY-NOTICES.txt glibc-source.tar; do
               cp "notices/$file" "$AGENT/$file"
           done
@@ -131,5 +131,5 @@ jobs:
                   --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA"
           done
           # The tag can have moved while the agents were tested.
-          flags=$(sh scripts/check-release-tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA")
+          flags=$(sh x11/scripts/check-release-tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA")
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" $flags release/*

@@ -9,6 +9,8 @@ pass and release publishing resumes.
 
 ## Test and build
 
+Paths and commands here are relative to this `x11/` folder.
+
 Run `sh scripts/test-blood-e2e.sh` with Docker on Linux ARM64 or x86-64.
 The image pins Blood 0.0.23, runs both packages' tests, checks and lint,
 and verifies that the agent is statically linked. The isolated Xvfb test
@@ -18,7 +20,7 @@ missing X authority.
 `sh scripts/test-hyprland.sh` checks the agent against a real Hyprland with
 xterm, GTK 3 and Chromium under XWayland. It needs an x86-64 Linux host with
 the virtual display and input drivers loaded (`sudo modprobe -a vkms uinput`).
-It also builds `wayland-bridge-agent` at the commit named in that script, installs
+It also builds `wayland-bridge-agent` from [`../wayland`](../wayland), installs
 it beside this agent and checks the two together on native `foot` windows. The
 Omarchy launchers there are stand-ins, without `uwsm-app` or systemd.
 Set `XWAYLAND=24.1.15-1` to run it against that xorg-xwayland release.
@@ -174,7 +176,7 @@ its FUSE mount, which needs a kernel that reports `fuse_connection` in `fdinfo`.
 ## Releases
 
 Push a tag that matches the version in `src/agent/package.blood`, such as
-`v0.1.0`, on a commit that is on `main`. A suffix, as in `v0.1.0-rc.1`, makes a
+`x11-v0.1.0`, on a commit that is on `main`. A suffix, as in `x11-v0.1.0-rc.1`, makes a
 pre-release. The Release workflow runs the end-to-end tests on ARM64 and x86-64,
 then publishes:
 
@@ -185,7 +187,7 @@ then publishes:
 - a `.sha256` file for each of these
 
 Check that a file was built by this workflow with
-`gh attestation verify x11-bridge-agent-aarch64 --repo omsubsys/x11-bridge`.
+`gh attestation verify x11-bridge-agent-aarch64 --repo omsubsys/bridge`.
 Running the workflow by hand builds and tests without publishing.
 
 ## Protocol

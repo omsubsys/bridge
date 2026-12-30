@@ -27,8 +27,9 @@ x11-bridge-agent is a static binary. It contains:
   GNU General Public License 3 with the GCC Runtime Library Exception
 
 glibc-source.tar in the same release holds the source of that glibc package.
-To use a changed glibc, build the agent from the x11-bridge source at the
-release's tag, as scripts/Dockerfile.blood does, with that glibc installed.
+To use a changed glibc, build the agent from the x11 folder of the bridge
+source at the release's tag, as scripts/Dockerfile.blood does, with that glibc
+installed.
 TEXT
     section 'x11-bridge: MIT License' /license
     section 'Blood: MIT License' /opt/blood/LICENSE

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Fail unless TAG may be released from COMMIT. Needs the full history.
-# Prints --prerelease for tags such as v1.2.0-rc.1.
+# Prints --prerelease for tags such as x11-v1.2.0-rc.1.
 set -eu
 [ $# = 2 ] || { echo "Usage: check-release-tag.sh TAG COMMIT" >&2; exit 2; }
 tag=$1 commit=$2
@@ -10,13 +10,13 @@ fail() {
     exit 1
 }
 
-version=$(git show "$commit:src/agent/package.blood" | sed -n 's/^    version: "\(.*\)"$/\1/p')
+version=$(git show "$commit:x11/src/agent/package.blood" | sed -n 's/^    version: "\(.*\)"$/\1/p')
 [ -n "$version" ] || fail "cannot read the agent version"
 case "$tag" in
-    "v$version" | "v$version"-?*) ;;
+    "x11-v$version" | "x11-v$version"-?*) ;;
     *) fail "tag $tag does not match agent version $version" ;;
 esac
-case "$tag" in
+case "${tag#x11-}" in
     *-*) flags=--prerelease ;;
     *) flags= ;;
 esac

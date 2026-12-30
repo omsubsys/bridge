@@ -3,13 +3,13 @@
 # Linux host with the virtual display driver loaded: sudo modprobe -a vkms uinput
 # The container is privileged, so that it can drive that display.
 # Arguments select checks by name. XWAYLAND picks another xorg-xwayland package
-# from the Arch archive, such as 24.1.15-1. WAYLAND_BRIDGE names another checkout,
-# or commit on GitHub, of the agent that streams Wayland windows.
+# from the Arch archive, such as 24.1.15-1. WAYLAND_BRIDGE names another build
+# context for the agent that streams Wayland windows, instead of ../wayland.
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 docker build -f "$repo/scripts/Dockerfile.blood" -t x11-bridge-blood-test "$repo"
 # The real agent for Wayland windows, installed beside this one as on a desktop.
-wayland=${WAYLAND_BRIDGE:-https://github.com/omsubsys/wayland-bridge.git#8bb72ea58d9f364fbcdcfd841e29f0a7ed7eac61}
+wayland=${WAYLAND_BRIDGE:-$repo/../wayland}
 file=scripts/Dockerfile.blood
 # A checkout's file is found from here, a repository's from its root.
 if [ -d "$wayland" ]; then file="$wayland/$file"; fi

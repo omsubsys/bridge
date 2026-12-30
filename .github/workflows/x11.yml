@@ -1,9 +1,11 @@
-name: Blood CI
+name: X11
 
 on:
   push:
     branches: [main]
+  # wayland/ too: the Hyprland guest checks both agents together.
   pull_request:
+    paths: ['x11/**', 'wayland/**', '.github/workflows/x11.yml']
   workflow_dispatch:
 
 permissions:
@@ -20,7 +22,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - run: sh scripts/test-blood-e2e.sh
+      - run: sh x11/scripts/test-blood-e2e.sh
 
   hyprland:
     name: Hyprland guest (XWayland ${{ matrix.xwayland || 'current' }})
@@ -35,6 +37,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       # A virtual display and virtual input devices for the compositor.
       - run: sudo modprobe -a vkms uinput
-      - run: sh scripts/test-hyprland.sh
+      - run: sh x11/scripts/test-hyprland.sh
         env:
           XWAYLAND: ${{ matrix.xwayland }}

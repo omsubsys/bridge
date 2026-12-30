@@ -36,8 +36,10 @@ backend.
 
 ## Build and run
 
+Paths and commands here are relative to this `wayland/` folder.
+
 Blood 0.0.23 and clang are required. The agent is one static Linux binary for
-x86-64 or ARM64; CI builds both and keeps them as workflow artifacts, and a `v*`
+x86-64 or ARM64; CI builds both and keeps them as workflow artifacts, and a `wayland-v*`
 tag publishes them as a release.
 
 ```sh
