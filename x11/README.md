@@ -61,6 +61,50 @@ UTF-8 of up to 1 MiB, with no images, rich text or INCR transfers. Text from the
 consumer makes the agent own the X11 `CLIPBOARD` selection, and text another X11
 client copies is sent to the consumer.
 
+### Placement and popups
+
+The agent offers `CAP_PLACE` (16) on a server with XRes 1.2. A consumer that
+accepts it is sent `Place`, kind 11, before the first frame and again whenever
+any field changes, within about 100 ms of the window or its parent moving. Other
+consumers and older agents are unaffected. The header names window 1 and the
+payload is 13 bytes, little-endian:
+
+| Offset | Type | Field |
+| --- | --- | --- |
+| 0 | u8 | Kind: 0 ordinary window, 1 menu or similar popup, 2 tooltip |
+| 1 | i32 | x of the content's origin, relative to the parent's |
+| 5 | i32 | y, likewise |
+| 9 | u32 | XID of the parent, as desktop operations print it, or 0 |
+
+Kinds 1 and 2 are override-redirect windows. Kind 2 is one whose
+`_NET_WM_WINDOW_TYPE` is tooltip, notification or drag image; without a type a
+popup is kind 1. Decoders refuse other values.
+
+The parent is `WM_TRANSIENT_FOR` when that names a window on screen of the same
+process without going in circles. Otherwise, for a popup, it is the window that
+had the focus when the popup appeared, and failing that the focused window of
+its process. With parent 0, `x` and `y` are relative to the screen.
+
+A popup leaves the focus where it was. Its stream takes keys only while the
+focus is in a window it belongs to, all as the X server reports processes:
+
+- With `WM_TRANSIENT_FOR`: a window the hint leads to from the popup, that is
+  the menus it came from and the first ordinary window, all on screen and of the
+  popup's process.
+- Without it, as Chromium's menus are: the window that had the focus when the
+  popup appeared, if of the popup's process. The desktop operation that
+  announces the popup follows the server's focus and map events, and records
+  that window each time the popup appears, taking it away when it goes. Where
+  the order of events cannot settle it, nothing is recorded. A desktop operation
+  that starts erases the records of its own application's popups, so a popup
+  open at that moment takes no keys until it is opened again. A popup streamed
+  with `--window` and never announced takes no keys.
+
+A tooltip takes no keys, and neither does any popup on a server without XRes
+1.2. A focus loss is noticed within about 10 ms, by asking. The pointer hovers
+over a popup under the same rule as its keys, and only at a point of it that
+nothing covers. A `Resize` of a popup is ignored.
+
 ### Input limitations
 
 XTEST input is global, so **do not allow input while the desktop may be
@@ -145,7 +189,16 @@ every operation behaves as above.
 `attach-app` replaces itself with the `wayland-bridge-agent` installed in the
 same folder. It needs one that accepts `--pid`.
 
-A window belongs to a launch when its process carries the launch's mark. `open`
+A window belongs to a launch when its process, or one it descends from, carries
+the launch's mark. An application can overwrite its own environment, as
+Chromium does, so X11 entries, terminal entries and `open-agent` are started
+under a second copy of the agent, which adopts what they detach and stays until
+all of it has exited. What an application hands to a process that was already
+running, to D-Bus activation or to systemd does not descend from it. The nearest
+mark decides: apps started from inside a launched app belong to that launch,
+unless they are a launch of their own. Descent alone never matches a process of
+another user, such as an app started through `sudo`. Where
+Linux refuses `prctl`, the agent says so and goes by the mark alone. `open`
 also shows one already open window, the most recently focused, when its class is exactly the entry's
 `StartupWMClass` and, unless the class starts with `org.omarchy.`, its program is
 the entry's. An entry with `X-Omarchy-Dock-Click=new` always starts another, as

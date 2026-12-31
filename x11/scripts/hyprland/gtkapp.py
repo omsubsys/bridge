@@ -1,5 +1,6 @@
 """A GTK 3 window that records what reaches it. Usage: gtkapp.py LOG"""
 
+import ctypes
 import json
 import sys
 
@@ -86,11 +87,18 @@ fixed.put(area, 10, 100)
 
 bar = Gtk.MenuBar()
 top = Gtk.MenuItem.new_with_mnemonic("_Menu")
+# Three items make this menu 81 pixels high. Hyprland cuts a popup to an even
+# size at scale 2 with XWayland unscaled, and GTK then scrolls it, so it is
+# made 82. odd_sized_popup_known_behaviour records the cutting itself.
+style = Gtk.CssProvider()
+style.load_from_data(b"menu { padding-bottom: 1px; }")
+Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 menu = Gtk.Menu()
 items = []
 for name in ("first", "second", "third"):
     item = Gtk.MenuItem(label=name)
     item.connect("activate", lambda _, chosen=name: record("menu", item=chosen))
+    item.connect("select", lambda _, chosen=name: record("select", item=chosen))
     menu.append(item)
     items.append((name, item))
 top.set_submenu(menu)
@@ -117,7 +125,61 @@ def menu_shown(*_):
 
 
 menu.connect("map", menu_shown)
-window.connect("key-press-event", lambda _, e: record("keypress", keyval=e.keyval, state=int(e.state), code=e.hardware_keycode) or False)
+
+# Popups as Chromium makes them are beyond GTK, which puts its hints on every
+# window, so these are made with Xlib, by this process.
+x11 = ctypes.CDLL("libX11.so.6")
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XDefaultRootWindow.restype = x11.XCreateSimpleWindow.restype = x11.XInternAtom.restype = ctypes.c_ulong
+display = ctypes.c_void_p(x11.XOpenDisplay(None))
+popups = []
+
+
+def chromium_popup(kind):
+    """An override-redirect window with a type and nothing that says whose it
+    is, while the keyboard stays with the GTK window."""
+    x, y = origin(window)
+    root = ctypes.c_ulong(x11.XDefaultRootWindow(display))
+    popup = ctypes.c_ulong(x11.XCreateSimpleWindow(
+        display, root, x + 40, y + 60, 120, 80, 0, ctypes.c_ulong(0), ctypes.c_ulong(0xCCCCCC)))
+    attributes = (ctypes.c_long * 15)()
+    attributes[11] = 1  # override_redirect
+    x11.XChangeWindowAttributes(display, popup, ctypes.c_ulong(1 << 9), attributes)
+    atom = ctypes.c_ulong(x11.XInternAtom(display, f"_NET_WM_WINDOW_TYPE_{kind}".encode(), 0))
+    x11.XChangeProperty(display, popup, ctypes.c_ulong(x11.XInternAtom(display, b"_NET_WM_WINDOW_TYPE", 0)),
+                        ctypes.c_ulong(4), 32, 0, ctypes.byref(atom), 1)
+    x11.XSelectInput(display, popup, ctypes.c_long(1 << 6))  # PointerMotionMask
+    x11.XMapRaised(display, popup)
+    x11.XSync(display, 0)
+    popups.append(popup)
+
+
+def popup_events():
+    event = (ctypes.c_long * 24)()
+    while x11.XPending(display):
+        x11.XNextEvent(display, event)
+        if ctypes.cast(event, ctypes.POINTER(ctypes.c_int))[0] == 6:  # MotionNotify
+            record("popuphover")
+    return True
+
+
+GLib.timeout_add(20, popup_events)
+
+
+def pressed(_, event):
+    record("keypress", keyval=event.keyval, state=int(event.state), code=event.hardware_keycode)
+    if event.keyval == Gdk.KEY_F7:
+        chromium_popup("MENU")
+    elif event.keyval == Gdk.KEY_F8:
+        chromium_popup("TOOLTIP")
+    elif event.keyval == Gdk.KEY_Escape:
+        while popups:
+            x11.XDestroyWindow(display, popups.pop())
+        x11.XSync(display, 0)
+    return False
+
+
+window.connect("key-press-event", pressed)
 window.connect("key-release-event", lambda _, e: record("keyrelease", keyval=e.keyval) or False)
 window.connect("destroy", Gtk.main_quit)
 window.show_all()
