@@ -1,5 +1,6 @@
 """Check the Blood agent on authenticated Xvfb."""
 import json
+import ctypes
 import os
 import re
 import select
@@ -241,6 +242,8 @@ def wait_for_title(env, title, timeout=30):
 HELLO, WINDOW, DESTROY, FRAME, INPUT, PAUSE, RESUME, RESIZE = 1, 2, 3, 4, 5, 6, 7, 9
 CLIPBOARD = 10
 VIEW, CONTROL = 1, 1 | 2 | 4 | 8
+# Offered with either; a consumer that does not ask is never sent a Place.
+PLACE, PLACE_MESSAGE = 16, 11
 
 
 def packet(kind, generation, window, payload=b""):
@@ -250,7 +253,7 @@ def packet(kind, generation, window, payload=b""):
 class Stream:
     """A consumer driving the agent's selected-window transport."""
 
-    def __init__(self, env, xid, allow_input=False, command=None):
+    def __init__(self, env, xid, allow_input=False, command=None, place=PLACE):
         self.process = subprocess.Popen(
             command or [BLOOD_AGENT, "--display", DISPLAY, "--window", str(xid)]
             + (["--allow-input"] if allow_input else []),
@@ -258,7 +261,7 @@ class Stream:
         )
         self.pending = b""
         kind, self.generation, window, payload = self.read()
-        offered = struct.pack("<I", CONTROL if allow_input else VIEW)
+        offered = struct.pack("<I", (CONTROL if allow_input else VIEW) | place)
         assert (kind, window, payload) == (HELLO, 0, offered), "bad stream handshake"
 
     def send(self, kind, window=1, payload=b"", generation=None):
@@ -657,8 +660,10 @@ class GrabCounter:
     it has the extension XWayland names itself with. `before_grab` runs while a
     grab is on its way to the server. The requests are kept in `requests`."""
 
-    def __init__(self, env, number=98, xwayland=False, before_grab=None):
+    def __init__(self, env, number=98, xwayland=False, before_grab=None, hidden=None):
         self.xwayland = xwayland
+        # An extension the server is to seem to lack.
+        self.hidden = hidden
         # Run once, when the next image has been read but not yet delivered.
         self.after_image, self.image_asked = None, False
         self.before_grab = before_grab
@@ -716,6 +721,8 @@ class GrabCounter:
                     if self.before_grab:
                         self.before_grab()
                 pending = pending[size:]
+            if self.hidden:
+                data = data.replace(self.hidden, self.hidden[:-1] + b"?")
             if self.xwayland:
                 # Ask about an extension the server does have, at the same length.
                 data = data.replace(b"\x08\0\0\0XWAYLAND", b"\x06\0\0\0XFIXES\0\0")
@@ -874,6 +881,194 @@ def check_unmapped_keys(env, work):
     settle(lambda: subprocess.run(["xdotool", "windowfocus", "--sync", str(last.xid)], env=env, timeout=5,
                                   stderr=subprocess.DEVNULL).returncode == 0, "the window manager did not catch up")
     last.stop()
+
+
+# One process: two ordinary windows, and popups that belong to the first in
+# various ways. It prints their ids.
+POPUPS = """
+import ctypes as c, time
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+root = c.c_ulong(x.XDefaultRootWindow(d))
+made = {}
+
+def window(name, width, height, left, popup=False):
+    w = c.c_ulong(x.XCreateSimpleWindow(d, root, left, 40, width, height, 0, c.c_ulong(0), c.c_ulong(0)))
+    if popup:
+        attributes = (c.c_long * 15)()
+        attributes[11] = 1
+        x.XChangeWindowAttributes(d, w, c.c_ulong(1 << 9), attributes)
+    x.XStoreName(d, w, name.encode())
+    made[name] = w
+
+def belongs(name, to):
+    x.XSetTransientForHint(d, made[name], made[to])
+
+window("parent", 300, 200, 10)
+window("sibling", 200, 200, 330)
+window("menu", 100, 80, 20, True)
+window("submenu", 100, 80, 130, True)
+window("orphan", 100, 80, 240, True)
+window("first", 100, 80, 350, True)
+window("second", 100, 80, 460, True)
+window("large", 900, 700, 50, True)
+window("doomed", 100, 80, 570, True)
+window("holder", 200, 100, 700)
+for name, to in (("menu", "parent"), ("submenu", "menu"), ("first", "second"), ("second", "first"),
+                 ("large", "parent"), ("doomed", "holder")):
+    belongs(name, to)
+for w in made.values():
+    x.XMapRaised(d, w)
+x.XSync(d, 0)
+print(" ".join(f"{name}={w.value}" for name, w in made.items()), flush=True)
+time.sleep(120)
+"""
+
+
+def check_popup_keys(env, work):
+    """A popup's stream types only into what the popup belongs to."""
+    app = subprocess.Popen([sys.executable, "-I", "-c", POPUPS], env=env, stdout=subprocess.PIPE, text=True)
+    ids = {name: int(xid) for name, xid in (part.split("=") for part in app.stdout.readline().split())}
+    stranger = Events(env, work, "blood-stranger", "150x100+850+10")
+    proxies, streams = [], []
+
+    def focus(xid):
+        settle(lambda: subprocess.run(["xdotool", "windowfocus", "--sync", str(xid)], env=env, timeout=5,
+                                      stderr=subprocess.DEVNULL).returncode == 0, "could not focus")
+
+    def open_stream(name, proxy=None, place=PLACE):
+        stream = Stream(env, ids[name], allow_input=True, place=place, command=[
+            BLOOD_AGENT, "--display", proxy.display if proxy else DISPLAY,
+            "--window", str(ids[name]), "--allow-input"])
+        streams.append(stream)
+        return stream
+
+    def start(name, **options):
+        stream = open_stream(name, **options)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+        stream.frame()
+        return stream
+
+    def down():
+        return keys_down(env) != "[]"
+
+    def accepted(stream, why):
+        stream.send(INPUT, payload=key(0x61, 1))
+        settle(down, f"no key {why}")
+        stream.send(INPUT, payload=key(0x61, 0))
+        settle(lambda: not down(), "the key stayed down")
+
+    def refused(stream, why):
+        stream.send(INPUT, payload=key(0x61, 1))
+        time.sleep(0.5)
+        assert not down(), f"a key was typed {why}"
+        assert stream.process.poll() is None, f"the stream ended {why}"
+        stream.send(INPUT, payload=key(0x61, 0))
+
+    def hold(stream):
+        focus(ids["parent"])
+        stream.send(INPUT, payload=key(0x61, 1))
+        settle(down, "the key was not pressed")
+
+    try:
+        menu, submenu = start("menu"), start("submenu")
+        focus(ids["parent"])
+        accepted(menu, "with the focus on the menu's window")
+        accepted(submenu, "through a submenu's chain")
+        focus(ids["sibling"])
+        refused(menu, "into another window of the same process")
+        refused(submenu, "from a submenu into another window")
+        focus(stranger.xid)
+        refused(menu, "into another process")
+        focus(ids["parent"])
+        for name, why in (("orphan", "from a popup with no parent"), ("first", "through a cycle of hints")):
+            refused(start(name), why)
+        print("a popup types only into the window it belongs to")
+
+        hold(menu)
+        focus(ids["sibling"])
+        settle(lambda: not down(), "focus loss did not release a popup's key")
+        hold(menu)
+        focus(stranger.xid)
+        settle(lambda: not down(), "focus on another process did not release a popup's key")
+        hold(submenu)
+        subprocess.run(["xdotool", "windowunmap", "--sync", str(ids["submenu"])], env=env, check=True, timeout=5)
+        settle(lambda: not down(), "unmapping did not release a popup's key")
+
+        large = start("large")
+        hold(large)
+        while not large.quiet():
+            large.read()
+        repaint(env, ids["large"], 0xff0000)
+        assert large.fill(32, time.monotonic() + 5), "no frame"
+        fd, size = large.process.stdout.fileno(), 900 * 700 * 4
+        probe = subprocess.Popen([sys.executable, "-I", "-c", (
+            "import ctypes as c, time; x=c.CDLL('libX11.so.6'); x.XOpenDisplay.restype=c.c_void_p; "
+            "d=c.c_void_p(x.XOpenDisplay(None)); k=(c.c_ubyte*32)(); print('ready', flush=True)\n"
+            "while x.XQueryKeymap(d,k) and any(k): time.sleep(0.005)\n"
+            "print('up', flush=True)")], env=env, stdout=subprocess.PIPE)
+
+        def read_until_line():
+            # Slowly enough to look, fast enough never to seem stalled, and
+            # without a pause in which it would.
+            deadline = time.monotonic() + 8
+            while not select.select([probe.stdout], [], [], 0.02)[0]:
+                assert time.monotonic() < deadline, "a popup's key stayed down during a frame"
+                if select.select([fd], [], [], 0)[0]:
+                    large.pending += os.read(fd, 32768)
+            return os.read(probe.stdout.fileno(), 64)
+
+        assert read_until_line().startswith(b"ready")
+        moving = subprocess.Popen(["xdotool", "windowfocus", str(ids["sibling"])], env=env)
+        assert read_until_line() == b"up\n"
+        assert moving.wait(timeout=5) == 0
+        probe.wait(timeout=5)
+        # Well short of the end: what the pipe holds is not yet read either.
+        assert len(large.pending) < size // 2, f"the key came up only after {len(large.pending)} of {size} bytes"
+        print("what a popup holds is released on unmap and focus loss, also during a frame")
+
+        # No XRes: the stream works, and takes no keys.
+        proxies.append(GrabCounter(env, 92, hidden=b"X-Resource"))
+        focus(ids["parent"])
+        refused(start("menu", proxy=proxies[-1], place=0), "without XRes")
+        print("a popup attaches without XRes")
+
+        # The parent goes between the checks and the measuring.
+        def destroy(name):
+            server_query(env, f"x.XDestroyWindow(d,c.c_ulong({ids[name]})); x.XSync(d,0)")
+
+        for name, gone in (("doomed", "holder"), ("orphan", "orphan")):
+            proxies.append(GrabCounter(env, 91 if name == "doomed" else 90))
+            proxy = proxies[-1]
+            stream = open_stream(name, proxy=proxy)
+            if gone == name:
+                proxy.hooks[40] = lambda: destroy(gone)
+                stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL | PLACE))
+                stream.until(lambda p: p[0] == DESTROY)
+                assert stream.process.wait(timeout=10) == 0, stream.process.stderr.read()
+            else:
+                proxy.hooks[40] = lambda: proxy.hooks.__setitem__(40, lambda: destroy(gone))
+                stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL | PLACE))
+                first = stream.read()
+                assert first[0] == PLACE_MESSAGE and placement(first)[3] == 0, first[:3]
+                stream.frame()
+        print("a window or parent that goes while it is placed ends nothing wrongly")
+
+        stream = open_stream("first")
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL | PLACE))
+        first = stream.read()
+        assert placement(first)[3] not in (ids["first"], ids["second"]), placement(first)
+    finally:
+        for stream in streams:
+            if stream.process.poll() is None:
+                stream.process.kill()
+        for proxy in proxies:
+            proxy.close()
+        stranger.stop()
+        app.kill()
+        app.wait(timeout=5)
 
 
 def check_release_paths(env, spawn, work):
@@ -2748,10 +2943,10 @@ def check_stream_errors(env, spawn):
 class Watch:
     """A desktop operation that prints one window identity per line."""
 
-    def __init__(self, env, *args, blocked=(), **options):
+    def __init__(self, env, *args, blocked=(), preexec=None, **options):
         self.process = subprocess.Popen(
             [BLOOD_AGENT, "--desktop", *args], env=env,
-            preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_BLOCK, blocked),
+            preexec_fn=lambda: (signal.pthread_sigmask(signal.SIG_BLOCK, blocked), preexec and preexec()),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
         self.pending = b""
 
@@ -2780,6 +2975,439 @@ class Watch:
         self.process.stdout.close()
         self.process.stderr.close()
         return status, error
+
+
+# A window with a menu and a submenu, a dialog of it, and an unrelated second
+# window. It writes down what it is given.
+MENUS = """
+import sys, gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+log = open(sys.argv[1], "a", buffering=1)
+
+def window(title, width):
+    w = Gtk.Window(title=title)
+    w.set_default_size(width, 200)
+    # False leaves the key to GTK.
+    w.connect("key-press-event", lambda _, e: log.write(f"key {title} {e.keyval}\\n") and False)
+    return w
+
+def item(label, submenu=None):
+    found = Gtk.MenuItem.new_with_mnemonic(label)
+    if submenu:
+        found.set_submenu(submenu)
+    else:
+        found.connect("activate", lambda _: log.write(f"chose {label}\\n"))
+    return found
+
+def menu(*items):
+    found = Gtk.Menu()
+    for entry in items:
+        found.append(entry)
+    # show_all on a window does not reach its submenus.
+    found.show_all()
+    return found
+
+first, other = window("blood-menus", 300), window("blood-other-document", 250)
+bar = Gtk.MenuBar()
+bar.append(item("_File", menu(item("One"), item("More", menu(item("Deep"), item("Deeper"))))))
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+box.pack_start(bar, False, False, 0)
+first.add(box)
+dialog = window("blood-dialog", 120)
+dialog.set_transient_for(first)
+for w in (other, first, dialog):
+    w.show_all()
+Gtk.main()
+"""
+
+
+def placement(packet):
+    popup, x, y, parent = struct.unpack("<BiiI", packet[3])
+    return popup, x, y, parent
+
+
+def origin(env, xid):
+    found = subprocess.check_output(["xwininfo", "-id", str(xid)], env=env, text=True, timeout=5)
+    return tuple(int(re.search(rf"Absolute upper-left {axis}:\s+(-?\d+)", found).group(1)) for axis in "XY")
+
+
+def offset(env, xid, parent):
+    return tuple(a - b for a, b in zip(origin(env, xid), origin(env, parent)))
+
+
+# Popups as Chromium makes them: override-redirect, with no hint of whose they
+# are. It maps one for each "NAME TYPE" line added to the file it is given.
+HINTLESS = """
+import ctypes as c, sys, time
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = x.XInternAtom.restype = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+root = c.c_ulong(x.XDefaultRootWindow(d))
+
+def window(width, height, left, top):
+    return c.c_ulong(x.XCreateSimpleWindow(d, root, left, top, width, height, 0, c.c_ulong(0), c.c_ulong(0)))
+
+def show(w):
+    x.XMapRaised(d, w)
+    x.XSync(d, 0)
+
+ordinary = []
+for name, left in (("blood-hintless", 10), ("blood-hintless-second", 330)):
+    w = window(300, 200, left, 40)
+    ordinary.append(w)
+    x.XStoreName(d, w, name.encode())
+    show(w)
+done, left, made = 0, 20, []
+while True:
+    lines = open(sys.argv[1]).read().splitlines()
+    for line in lines[done:]:
+        verb, what = line.split()
+        if verb == "unfocus":
+            x.XSetInputFocus(d, c.c_ulong(int(what)), 0, c.c_ulong(0))
+        elif verb == "hide":
+            x.XUnmapWindow(d, made[int(what)])
+        elif verb == "show":
+            x.XMapRaised(d, made[int(what)])
+        else:
+            w = window(80, 60, left, 60)
+            made.append(w)
+            left += 90
+            attributes = (c.c_long * 15)()
+            attributes[11] = 1
+            x.XChangeWindowAttributes(d, w, c.c_ulong(1 << 9), attributes)
+            atom = c.c_ulong(x.XInternAtom(d, f"_NET_WM_WINDOW_TYPE_{what}".encode(), 0))
+            x.XChangeProperty(d, w, c.c_ulong(x.XInternAtom(d, b"_NET_WM_WINDOW_TYPE", 0)), c.c_ulong(4), 32, 0,
+                              c.byref(atom), 1)
+            # The focus moves in the same write as the map, before or after it.
+            if verb == "focused-popup":
+                x.XSetInputFocus(d, ordinary[1], 2, c.c_ulong(0))
+            x.XMapRaised(d, w)
+            if verb == "popup-focusing":
+                x.XSetInputFocus(d, ordinary[1], 2, c.c_ulong(0))
+        x.XSync(d, 0)
+    done = len(lines)
+    time.sleep(0.05)
+"""
+
+
+def check_hintless_popups(env, work, home, entry, app):
+    """A popup without WM_TRANSIENT_FOR types only into the window that had the
+    focus when it appeared."""
+    token = "5e" * 16
+    script, commands = Path(work, "hintless.py"), Path(work, "hintless.commands")
+    script.write_text(HINTLESS)
+    commands.write_text("")
+    entry(home, "hintless.desktop", app + f"Name=Hintless\nExec={sys.executable} {script} {commands}\n")
+    watch = Watch(env, "launch", token, "hintless.desktop")
+    ids = {wait_for_title(env, name): name for name in ("blood-hintless", "blood-hintless-second")}
+    assert {watch.window() for _ in ids} == set(ids)
+    main, second = (next(w for w, n in ids.items() if n == name)
+                    for name in ("blood-hintless", "blood-hintless-second"))
+    stranger = Events(env, work, "blood-hintless-stranger", "150x100+850+10")
+    streams = []
+
+    def focus(xid):
+        settle(lambda: subprocess.run(["xdotool", "windowfocus", "--sync", str(xid)], env=env, timeout=5,
+                                      stderr=subprocess.DEVNULL).returncode == 0, "could not focus")
+
+    def command(line):
+        commands.write_text(commands.read_text() + line + "\n")
+
+    def popup(kind, verb="popup"):
+        command(f"{verb} {kind}")
+        xid = watch.window()
+        assert xid, f"the {kind} popup was not announced"
+        return xid
+
+    def attach(xid):
+        stream = Stream(env, xid, allow_input=True,
+                        command=[BLOOD_AGENT, "--desktop", "attach-app", token, str(xid), "hintless.desktop"])
+        streams.append(stream)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL | PLACE))
+        where = stream.read()
+        assert where[0] == PLACE_MESSAGE, where[0]
+        stream.frame()
+        return stream, placement(where)
+
+    def down():
+        return keys_down(env) != "[]"
+
+    def accepted(stream, why):
+        stream.send(INPUT, payload=key(0x61, 1))
+        settle(down, f"no key {why}")
+        stream.send(INPUT, payload=key(0x61, 0))
+        settle(lambda: not down(), "the key stayed down")
+
+    def refused(stream, why):
+        stream.send(INPUT, payload=key(0x61, 1))
+        time.sleep(0.5)
+        assert not down(), f"a key was typed {why}"
+        assert stream.process.poll() is None, f"the stream ended {why}"
+        stream.send(INPUT, payload=key(0x61, 0))
+
+    def pointer():
+        found = subprocess.check_output(["xdotool", "getmouselocation"], env=env, text=True, timeout=5)
+        return tuple(int(part.split(":")[1]) for part in found.split()[:2])
+
+    try:
+        focus(main)
+        xid = popup("MENU")
+        menu, where = attach(xid)
+        assert where == (1, *offset(env, xid, main), main), (where, offset(env, xid, main))
+        accepted(menu, "with the focus where the popup appeared")
+        menu.send(INPUT, payload=motion(30, 20))
+        left, top = origin(env, xid)
+        settle(lambda: pointer() == (left + 30, top + 20), "the pointer did not hover")
+        focus(second)
+        refused(menu, "into a second window of the same process")
+        focus(stranger.xid)
+        refused(menu, "into another process")
+        focus(main)
+        accepted(menu, "with the focus back")
+        menu.send(INPUT, payload=key(0x61, 1))
+        settle(down, "the key was not pressed")
+        focus(second)
+        settle(lambda: not down(), "focus moving did not release the key")
+
+        focus(main)
+        tooltip, where = attach(popup("TOOLTIP"))
+        assert where[0] == 2 and where[3] == main, where
+        refused(tooltip, "from a tooltip")
+
+        focus(stranger.xid)
+        orphan, _ = attach(popup("MENU"))
+        refused(orphan, "from a popup that appeared under another process's focus")
+        focus(main)
+        refused(orphan, "from a popup that appeared under another process's focus, with it gone")
+
+        # One window, shown over one document and then over the other.
+        command("hide 0")
+        settle(lambda: "IsViewable" not in subprocess.check_output(
+            ["xwininfo", "-id", str(xid)], env=env, text=True, timeout=5), "the popup stayed")
+        time.sleep(0.5)  # a watcher that only looks now and then has to see it gone
+        focus(second)
+        command("show 0")
+        settle(lambda: "IsViewable" in subprocess.check_output(
+            ["xwininfo", "-id", str(xid)], env=env, text=True, timeout=5), "the popup did not come back")
+        time.sleep(0.5)
+        accepted(menu, "where the popup appeared again")
+        focus(main)
+        refused(menu, "where the popup appeared the time before")
+
+        # The focus moves just after the popup appears, and just before it.
+        focus(main)
+        moved, _ = attach(popup("MENU", "popup-focusing"))
+        refused(moved, "into what took the focus after the popup appeared")
+        focus(main)
+        accepted(moved, "where the popup appeared, however soon the focus left")
+        focus(main)
+        early, _ = attach(popup("MENU", "focused-popup"))
+        accepted(early, "where the focus went just before the popup appeared")
+        focus(main)
+        refused(early, "where the focus was before it moved")
+
+        # A click on an unfocused window focuses it and opens its menu at once,
+        # from no focus at all or from the root.
+        top = int(server_query(env, "print(x.XDefaultRootWindow(d))"))
+        # Openbox would give the focus back before the click could.
+        subprocess.run(["pkill", "-STOP", "-x", "openbox"], check=True, timeout=5)
+        try:
+            for nowhere in (0, top):
+                command(f"unfocus {nowhere}")
+                time.sleep(0.5)
+                assert int(server_query(env, "w=c.c_ulong(); r=c.c_int(); "
+                    "x.XGetInputFocus(d,c.byref(w),c.byref(r)); print(w.value)")) == nowhere
+                clicked, _ = attach(popup("MENU", "focused-popup"))
+                accepted(clicked, f"just after the focus came from {nowhere:#x}")
+        finally:
+            subprocess.run(["pkill", "-CONT", "-x", "openbox"], check=True, timeout=5)
+
+        # Another application's watcher leaves this one's records alone, both
+        # when it starts and when it is slow to see a popup go and come back.
+        elsewhere = Watch(env, "watch", "6b" * 16)
+        time.sleep(1)
+        accepted(clicked, "once another application's watcher had started")
+        elsewhere.process.send_signal(signal.SIGSTOP)
+        focus(second)
+        command("hide 6")
+        time.sleep(0.5)
+        command("show 6")
+        time.sleep(0.5)
+        elsewhere.process.send_signal(signal.SIGCONT)
+        time.sleep(0.5)
+        accepted(clicked, "once a slower watcher of another application had caught up")
+        assert elsewhere.finish()[0] == 0
+
+        # A watcher that finds the popup open cannot know where the focus was,
+        # whatever an earlier one recorded.
+        focus(second)
+        later = Watch(env, "watch", token)
+        seen = set()
+        while xid not in seen:
+            found = later.window()
+            assert found, f"the open popup was not announced, only {seen}"
+            seen.add(found)
+        reopened, _ = attach(xid)
+        refused(reopened, "from a popup already open when it was found")
+        assert later.finish()[0] == 0
+        print("a popup without WM_TRANSIENT_FOR types only where the focus was when it appeared")
+        for stream in streams:
+            assert stream.close() == 0
+    finally:
+        for stream in streams:
+            if stream.process.poll() is None:
+                stream.process.kill()
+        subprocess.run(["pkill", "-f", str(script)], check=False)
+        watch.process.kill()
+        stranger.stop()
+        Path(home, "applications", "hintless.desktop").unlink()
+
+
+def check_menu_keys(env, work, home, entry, app, token):
+    """A GTK menu and submenu take keys on their own streams and are placed."""
+    script, log = Path(work, "menus.py"), Path(work, "menus.log")
+    script.write_text(MENUS)
+    log.write_text("")
+    entry(home, "menus.desktop", app + f"Name=Menus\nExec={sys.executable} {script} {log}\n")
+    watch = Watch(env, "launch", token, "menus.desktop")
+    ids = {wait_for_title(env, name): name for name in ("blood-menus", "blood-other-document", "blood-dialog")}
+    assert {watch.window() for _ in ids} == set(ids)
+    main, other, dialog = (next(w for w, n in ids.items() if n == name)
+                           for name in ("blood-menus", "blood-other-document", "blood-dialog"))
+    streams = []
+
+    def attach(xid):
+        stream = Stream(env, xid, allow_input=True,
+                        command=[BLOOD_AGENT, "--desktop", "attach-app", token, str(xid), "menus.desktop"])
+        streams.append(stream)
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL | PLACE))
+        first = stream.read()
+        assert first[0] == PLACE_MESSAGE, f"no Place before the first frame: {first[0]}"
+        _, size, _ = stream.frame()
+        return stream, placement(first), size
+
+    def placed(stream):
+        return stream.until(lambda p: p[0] == PLACE_MESSAGE and placement(p))
+
+    def tap(stream, keysym):
+        stream.send(INPUT, payload=key(keysym, 1))
+        stream.send(INPUT, payload=key(keysym, 0))
+
+    def logged(line):
+        settle(lambda: line in log.read_text().splitlines(), f"not logged: {line}\n{log.read_text()}")
+
+    def focus(xid):
+        subprocess.run(["xdotool", "windowactivate", "--sync", str(xid)], env=env, check=True, timeout=5)
+        subprocess.run(["xdotool", "windowfocus", "--sync", str(xid)], env=env, check=True, timeout=5)
+
+    try:
+        focus(main)
+        document, where, _ = attach(main)
+        assert where == (0, *origin(env, main), 0), (where, origin(env, main))
+        subprocess.run(["xdotool", "windowmove", "--sync", str(main), "300", "250"], env=env, check=True, timeout=5)
+        settle(lambda: placed(document) == (0, *origin(env, main), 0), "a moved window was not placed again")
+        box, where, _ = attach(dialog)
+        assert where == (0, *offset(env, dialog, main), main), where
+        subprocess.run(["xdotool", "windowmove", "--sync", str(main), "260", "220"], env=env, check=True, timeout=5)
+        settle(lambda: placed(box) == (0, *offset(env, dialog, main), main), "a parent's move went unnoticed")
+        print("windows are placed, and again when they or their parent move")
+
+        # The same process's other document has the focus: nothing crosses over.
+        focus(main)
+        stray, _, _ = attach(other)
+        tap(stray, 0x71)
+        stray.send(PAUSE)
+        time.sleep(0.5)
+        assert "key " not in log.read_text(), log.read_text()
+        print("keys for one document do not reach another")
+
+        focus(main)
+        # F10 opens the menu bar's first menu.
+        tap(document, 0xffc7)
+        menu = watch.window()
+        assert menu, "the menu was not announced"
+        popup, where, size = attach(menu)
+        assert where == (1, *offset(env, menu, main), main), (where, offset(env, menu, main))
+        popup.send(RESIZE, payload=struct.pack("<II", size[0] + 40, size[1] + 40))
+        tap(popup, 0xff54)
+        tap(popup, 0xff54)
+        tap(popup, 0xff53)
+        submenu = watch.window()
+        assert submenu, "the submenu was not announced"
+        deeper, where, _ = attach(submenu)
+        assert where[0] == 1 and where[3] in (menu, main), where
+        assert where[1:3] == offset(env, submenu, where[3]), where
+        now = subprocess.check_output(["xwininfo", "-id", str(menu)], env=env, text=True, timeout=5)
+        assert f"Width: {size[0]}\n" in now, f"a client resized a menu\n{now}"
+        print("the submenu's parent is", "the menu" if where[3] == menu else "the window")
+        tap(deeper, 0xff54)
+        tap(deeper, 0xff0d)
+        logged("chose Deeper")
+
+        def viewable(xid):
+            found = subprocess.check_output(["xwininfo", "-id", str(xid)], env=env, text=True, timeout=5)
+            return "IsViewable" in found
+
+        def shown(open_menu, open_submenu):
+            settle(lambda: (viewable(menu), viewable(submenu)) == (open_menu, open_submenu),
+                   f"expected the menus to be {open_menu}, {open_submenu}")
+
+        def pixels(stream):
+            return stream.until(lambda p: p[0] == FRAME and p[3][8:])
+
+        def hover(stream, part):
+            # A hand moves in steps; GTK may ignore a single jump.
+            for x in (size[0] // 4, size[0] // 3, size[0] // 2):
+                stream.send(INPUT, payload=motion(x, size[1] * part // 4))
+                time.sleep(0.1)
+
+        shown(False, False)
+        focus(main)
+        tap(document, 0xffc7)
+        shown(True, False)
+        before = pixels(popup)
+        # The second of two items has the submenu.
+        hover(popup, 3)
+        shown(True, True)
+        settle(lambda: pixels(popup) != before, "hovering highlighted nothing")
+        print("hovering highlights a menu item and opens a submenu")
+
+        # One Escape is one key press to the guest; GTK closes the whole chain.
+        tap(popup, 0xff53)
+        counter = GrabCounter(env, 89)
+        try:
+            escape = Stream(env, submenu, allow_input=True, command=[
+                BLOOD_AGENT, "--display", counter.display, "--window", str(submenu), "--allow-input"])
+            streams.append(escape)
+            escape.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+            escape.frame()
+            tap(escape, 0xff1b)
+            shown(False, False)
+            assert escape.close() == 0
+        finally:
+            counter.close()
+        typed = [r[4] for r in counter.requests if len(r) == 36 and r[1] == 2 and r[4] in (2, 3)]
+        assert typed == [2, 3], f"one Escape went out as {typed}"
+        for name in ("F10", "Down", "Down", "Right"):
+            subprocess.run(["xdotool", "key", name], env=env, check=True, timeout=5)
+        shown(True, True)
+        subprocess.run(["xdotool", "key", "Escape"], env=env, check=True, timeout=5)
+        shown(False, False)
+        print("one Escape reaches the guest once, and GTK closes a submenu with its menu")
+        print("a GTK menu and submenu are placed, keep their size and take keys")
+        for stream in streams:
+            if stream.process.poll() is None:
+                stream.close()
+    finally:
+        for stream in streams:
+            if stream.process.poll() is None:
+                stream.process.kill()
+        watch.process.kill()
+        for xid in ids:
+            subprocess.run(["xkill", "-id", str(xid)], env=env, timeout=5, capture_output=True)
+        Path(home, "applications", "menus.desktop").unlink()
 
 
 def check_desktop(env, spawn, work):
@@ -2971,6 +3599,9 @@ def check_desktop(env, spawn, work):
     child.terminate()
     print("open reuses a running application")
 
+    check_menu_keys(env, work, home, entry, app, token)
+    check_hintless_popups(env, work, home, entry, app)
+
     # xterm's Ctrl+click menu is override-redirect: no client list has it.
     first = Watch(env, "launch", token, "term.desktop")
     main = first.window()
@@ -3006,6 +3637,22 @@ def check_desktop(env, spawn, work):
     stranger.kill()
     stranger.wait(timeout=5)
     print("another process's popup is refused")
+
+    # A menu that is open as open starts is new the next time.
+    xdotool("windowactivate", "--sync", str(main))
+    xdotool("mousemove", "--window", str(main), "40", "40", "keydown", "ctrl", "mousedown", "1")
+    settle(lambda: subprocess.run(["xwininfo", "-id", str(menu)], env=env, capture_output=True,
+                                  text=True, timeout=5).stdout.count("IsViewable"), "the menu did not reopen")
+    third = Watch(env, "open", "a" * 32, "term.desktop")
+    assert third.window(), "the running xterm was not reused"
+    assert third.window(timeout=1) is None, "an open menu was announced"
+    xdotool("mouseup", "1", "keyup", "ctrl")
+    time.sleep(0.5)
+    xdotool("mousemove", "--window", str(main), "40", "40", "keydown", "ctrl", "mousedown", "1")
+    assert third.window() == menu, "a reopened menu was not announced"
+    xdotool("mouseup", "1", "keyup", "ctrl")
+    assert third.finish()[0] == 0
+    print("a menu open at the start is announced when it opens again")
     assert second.finish()[0] == 0 and first.finish()[0] == 0
     subprocess.run(["xkill", "-id", str(main)], env=env, check=True, timeout=5, stdout=subprocess.DEVNULL)
 
@@ -3611,6 +4258,338 @@ exec env -i DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" \\
 """
 
 
+# Detaches, so that its parent is gone, then keeps none of its environment, as
+# Chromium's browser process does by overwriting it.
+DETACHED = """import os, sys
+if os.fork():
+    os._exit(0)
+keep = {name: os.environ[name] for name in ("DISPLAY", "XAUTHORITY")}
+os.execve("/usr/bin/xterm", ["xterm", "-title", sys.argv[1], "-e", "sleep", "600"], keep)
+"""
+
+
+def check_detached(env, work):
+    home = Path(work, "detached")
+    apps = home / "data/applications"
+    apps.mkdir(parents=True)
+    (home / "app.py").write_text(DETACHED)
+    for name in ("one", "two"):
+        (apps / f"{name}.desktop").write_text(
+            f"[Desktop Entry]\nType=Application\nName={name}\nExec=python3 {home / 'app.py'} detached-{name}\n")
+    env = dict(env, XDG_DATA_HOME=str(home / "data"), XDG_DATA_DIRS="/nowhere")
+    one, two = "4" * 32, "5" * 32
+    tokens = [digit * 32 for digit in "456789"]
+
+    def attached(token, xid):
+        stream = Stream(env, xid, allow_input=True, command=[BLOOD_AGENT, "--desktop", "attach", token, str(xid)])
+        stream.send(HELLO, window=0, payload=struct.pack("<I", CONTROL))
+        stream.frame()
+        return stream.close() == 0
+
+    def refused(token, xid):
+        return subprocess.run([BLOOD_AGENT, "--desktop", "attach", token, str(xid)],
+                              env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=20).returncode != 0
+
+    def keepers():
+        found = []
+        for path in Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                if b"\0--keep\0" in path.read_bytes() and any(
+                        f"X11_BRIDGE_LAUNCH_ID={token}".encode() in (path.parent / "environ").read_bytes()
+                        for token in tokens):
+                    found.append(int(path.parent.name))
+            except OSError:
+                pass
+        return found
+
+    watches = []
+
+    def watching(*args, **options):
+        watches.append(Watch(env, *args, **options))
+        return watches[-1]
+
+    def stop_launches():
+        for keeper in keepers():
+            below = [keeper]
+            for pid in below:
+                below += [child for child, _ in children_of(pid)]
+            for pid in reversed(below):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        for watch in watches:
+            if watch.process.poll() is None:
+                watch.process.kill()
+
+    def close(xid):
+        subprocess.run(["xkill", "-id", str(xid)], env=env, check=True, timeout=5, stdout=subprocess.DEVNULL)
+
+    def zombies(pid):
+        return [child for child, state in children_of(pid) if state == "Z"]
+
+    (apps / "test.bus.desktop").write_text(
+        f"[Desktop Entry]\nType=Application\nName=Bus\nDBusActivatable=true\nExec=python3 {home / 'app.py'} detached-bus\n")
+    (apps / "plain.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Plain\nExec=xterm -title kept-alone -e sleep 600\n")
+
+    stranger = subprocess.Popen(["xterm", "-title", "unrelated", "-e", "sleep", "600"], env=env)
+    try:
+        bus = watching("launch", "6" * 32, "test.bus.desktop")
+        xid = bus.window()
+        assert xid and xid == wait_for_title(env, "detached-bus"), "D-Bus activatable entry's window not reported"
+        close(xid)
+        settle(lambda: not keepers() and not zombies(bus.process.pid), "an exited keeper was left a zombie")
+        assert bus.finish()[0] == 0
+        settle(lambda: not keepers(), "a keeper outlived a D-Bus activatable entry")
+
+        pair = [watching("launch", token, "one.desktop") for token in (one, two)]
+        both = [watch.window() for watch in pair]
+        assert all(both) and both[0] != both[1], f"launches at once: {both}"
+        assert all(watch.window(timeout=1) is None for watch in pair), "a launch claimed the other's window"
+        assert refused(one, both[1]) and refused(two, both[0])
+        for watch, xid in zip(pair, both):
+            close(xid)
+            assert watch.finish()[0] == 0
+        settle(lambda: not keepers(), "a keeper outlived its application")
+
+        alone = watching("launch", one, "plain.desktop", preexec=deny_subreaper)
+        xid = alone.window()
+        assert xid and xid == wait_for_title(env, "kept-alone"), "not launched when prctl fails"
+        close(xid)
+        status, error = alone.finish()
+        assert status == 0 and error == ("x11-bridge-agent: cannot keep this launch together; "
+                                         "its windows are recognised by its mark alone\n"), error
+        settle(lambda: not keepers(), "a keeper that adopts nothing stayed")
+
+        first = watching("launch", one, "one.desktop")
+        xid = first.window()
+        assert xid and xid == wait_for_title(env, "detached-one"), "detached window not reported"
+        second = watching("launch", two, "two.desktop")
+        other = second.window()
+        assert other and other == wait_for_title(env, "detached-two"), "second launch not reported"
+        assert attached(one, xid)
+        assert refused(one, other), "another launch's window was attached"
+        assert refused(two, xid), "another launch's window was attached"
+        assert refused(one, wait_for_title(env, "unrelated")), "an unrelated window was attached"
+        assert first.window(timeout=1) is None, "an unrelated window was reported"
+        # Hanging up leaves the applications and their keepers running.
+        assert first.finish()[0] == 0 and second.finish()[0] == 0
+        assert len(keepers()) == 2 and attached(one, xid), keepers()
+        for window in (xid, other):
+            subprocess.run(["xkill", "-id", str(window)], env=env, check=True, timeout=5, stdout=subprocess.DEVNULL)
+        settle(lambda: not keepers(), "a keeper outlived its application")
+
+        # The agent dies while a slow launcher is still running.
+        (home / "bin").mkdir()
+        (home / "bin/gio").write_text(f"#!/bin/sh\nsleep 3\nexec {shutil.which('gio')} \"$@\"\n")
+        (home / "bin/gio").chmod(0o755)
+        dying = Watch(dict(env, PATH=f"{home / 'bin'}:{env['PATH']}"), "launch", "7" * 32, "one.desktop")
+        watches.append(dying)
+        time.sleep(1)
+        dying.process.kill()
+        dying.process.wait(timeout=5)
+        xid = wait_for_title(env, "detached-one")
+        later = watching("watch", "7" * 32)
+        assert later.window() == xid, "a launch whose agent died was lost"
+        close(xid)
+        assert later.finish()[0] == 0
+        settle(lambda: not keepers(), "a keeper outlived its application")
+
+        # A launch made from inside another keeps its windows.
+        (home / "nest.py").write_text(
+            "import subprocess, sys, time\n"
+            "inner = subprocess.Popen([sys.argv[1], '--desktop', 'launch', sys.argv[2], 'one.desktop'],\n"
+            "                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)\n"
+            "time.sleep(600)\n")
+        (apps / "nest.desktop").write_text(
+            f"[Desktop Entry]\nType=Application\nName=Nest\nExec=python3 {home / 'nest.py'} {BLOOD_AGENT} {'9' * 32}\n")
+        outer = watching("launch", "8" * 32, "nest.desktop")
+        xid = wait_for_title(env, "detached-one")
+        assert outer.window(timeout=2) is None, "the outer launch claimed the inner launch's window"
+        assert refused("8" * 32, xid) and attached("9" * 32, xid)
+        close(xid)
+
+        # Descent does not reach another user's process.
+        if os.geteuid() == 0:
+            cookie = home / "cookie"
+            shutil.copy(env["XAUTHORITY"], cookie)
+            cookie.chmod(0o644)
+            for folder in (home, *home.parents):
+                if str(folder).startswith(str(work)):
+                    folder.chmod(0o711)
+            (home / "other.py").write_text(DETACHED.replace(
+                'os.execve(', 'keep["XAUTHORITY"] = sys.argv[2]\nos.setuid(65534)\nos.execve('))
+            (apps / "other.desktop").write_text(
+                f"[Desktop Entry]\nType=Application\nName=Other\nExec=python3 {home / 'other.py'} other-user {cookie}\n")
+            user = watching("launch", one, "other.desktop")
+            xid = wait_for_title(env, "other-user")
+            assert user.window(timeout=2) is None and refused(one, xid), "another user's window was accepted"
+            close(xid)
+        else:
+            print("SKIPPED: another user's window (not root)")
+    finally:
+        stop_launches()
+        stranger.terminate()
+        stranger.wait(timeout=5)
+    print("a detached application that drops its environment is still recognised")
+
+
+# What a launched program can see of how it was started.
+SEEN = """import json, os, sys
+def link(fd):
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}").split(":[")[0]
+    except OSError:
+        return None
+pid = os.getpid()
+json.dump({"env": open("/proc/self/environ", "rb").read().decode().split("\\0"), "argv": sys.argv[1:],
+           "cwd": os.getcwd(), "fds": {fd: link(fd) for fd in os.listdir("/proc/self/fd") if link(fd)},
+           "session leader": os.getsid(0) == pid, "group leader": os.getpgrp() == pid}, open(sys.argv[1], "w"))
+"""
+# Many detached processes that all exit at the same moment.
+MANY = """import os, time
+end = time.monotonic() + 2
+for _ in range(200):
+    child = os.fork()
+    if not child:
+        if os.fork():
+            os._exit(0)
+        time.sleep(max(0, end - time.monotonic()))
+        os._exit(0)
+    os.waitpid(child, 0)
+time.sleep(600)
+"""
+
+
+def children_of(pid):
+    """(process, state) for each child."""
+    found = []
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            state, parent = path.read_text().rsplit(") ", 1)[1].split()[:2]
+        except OSError:
+            continue
+        if int(parent) == pid:
+            found.append((int(path.parent.name), state))
+    return found
+
+
+def keep(mode, argv, **options):
+    """Start a keeper as the agent does, with the command in a pipe."""
+    read, write = os.pipe()
+    keeper = subprocess.Popen([BLOOD_AGENT, "--keep", mode, str(read)], pass_fds=(read,), **options)
+    os.close(read)
+    os.write(write, b"".join(arg.encode() + b"\0" for arg in argv))
+    os.close(write)
+    return keeper
+
+
+def refuses_commands(env, home):
+    """--keep takes nothing from the command line or the standard three."""
+    made = home / "made"
+    line = f"touch\0{made}\0".encode()
+    (home / "command").write_bytes(line)
+
+    def refused(args, **options):
+        result = subprocess.run([BLOOD_AGENT, "--keep", *args], env=env, capture_output=True, timeout=10, **options)
+        assert result.returncode == 2 and b"agent's own use" in result.stderr and not result.stdout, (args, result)
+        assert not made.exists(), args
+
+    for args in ([], ["touch", str(made)], ["wait", "touch", str(made)], ["wait"], ["wait", str(home / "command")]):
+        refused(args, stdin=subprocess.DEVNULL)
+    for mode in ("wait", "detach"):
+        for where in ("0", "/proc/self/fd/0", "-1", "99"):
+            refused([mode, where], input=line)
+    for number in ("1", "2"):
+        refused(["wait", number], input=line)
+    # A file, and standard input again under another number.
+    with open(home / "command", "rb") as file:
+        refused(["wait", str(file.fileno())], pass_fds=(file.fileno(),), stdin=subprocess.DEVNULL)
+    read, write = os.pipe()
+    os.write(write, line)
+    os.close(write)
+    copy = os.dup(read)
+    refused(["wait", str(copy)], stdin=read, pass_fds=(copy,))
+    os.close(read)
+    os.close(copy)
+    print("--keep runs no command given to it from outside")
+
+
+def check_keeper(env, work):
+    home = Path(work, "keeper")
+    home.mkdir()
+    (home / "seen.py").write_text(SEEN)
+    env = dict(env, X11_BRIDGE_TEST="a b=c", EMPTY="")
+
+    def inherited():
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
+
+    def run(mode, argv):
+        options = dict(env=env, cwd=home, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       start_new_session=True, preexec_fn=inherited)
+        if mode is None:
+            assert subprocess.run(argv, stdout=subprocess.DEVNULL, timeout=20, **options).returncode == 0
+            return None
+        keeper = keep(mode, argv, stdout=subprocess.PIPE, **options)
+        return keeper.communicate(timeout=20)[0]
+
+    refuses_commands(env, home)
+    seen = {}
+    for mode in (None, "wait", "detach"):
+        out, status = home / f"seen.{mode}", home / f"status.{mode}"
+        report = run(mode, ["python3", str(home / "seen.py"), str(out), "two words", ""])
+        assert report in (None, b"y0"), report
+        run(mode, ["cp", "/proc/self/status", str(status)])
+        data = json.loads(out.read_text())
+        data["argv"] = data["argv"][1:]
+        # Signals 32 and 33 are glibc's own. It leaves them ignored in whatever it
+        # spawns, as it did when the agent started applications itself.
+        data["signals"] = {name: int(value, 16) & ~(0b11 << 31) for name, value in (
+            line.split(":") for line in status.read_text().splitlines()
+            if line.startswith(("SigBlk", "SigIgn", "SigCgt")))}
+        seen[mode] = data
+    for mode in ("wait", "detach"):
+        for key, value in seen[None].items():
+            assert seen[mode][key] == value, (mode, key, value, seen[mode][key])
+    assert run("wait", ["false"]) == b"y1"
+    print("a kept program sees what a directly started one sees, but for its parent")
+
+    many = keep("detach", ["python3", "-c", MANY], env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True)
+    try:
+        assert many.stdout.read(2) == b"y0"
+        settle(lambda: len(children_of(many.pid)) > 100, "orphans were not adopted")
+        settle(lambda: len(children_of(many.pid)) == 1, f"left: {children_of(many.pid)[:5]}")
+        (left, state), = children_of(many.pid)
+        assert state != "Z"
+        os.kill(left, signal.SIGKILL)
+        assert many.wait(timeout=5) == 0
+    finally:
+        many.kill()
+        many.stdout.close()
+    print("a keeper reaps many processes that exit at once")
+
+
+def deny_subreaper():
+    """A seccomp filter under which prctl(PR_SET_CHILD_SUBREAPER) fails."""
+    number = {"x86_64": 157, "aarch64": 167}[os.uname().machine]
+
+    class Instruction(ctypes.Structure):
+        _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte), ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint)]
+
+    class Program(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(Instruction))]
+
+    code = (Instruction * 6)((0x20, 0, 0, 0), (0x15, 0, 3, number), (0x20, 0, 0, 16), (0x15, 0, 1, 36),
+                             (0x06, 0, 0, 0x50001), (0x06, 0, 0, 0x7fff0000))
+    libc = ctypes.CDLL(None, use_errno=True)
+    program = Program(6, code)
+    if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, ctypes.byref(program)):
+        os._exit(97)
+
+
 def check_app_owners(env, work):
     home = Path(work, "owners")
     tools, apps, real = home / "tools", home / "data/applications", home / "real"
@@ -3819,6 +4798,28 @@ def check_launching(env, work):
         assert result.returncode == 1 and helper.encode() in result.stderr and b"seconds" in result.stderr, result
         assert limit - 1 < took < limit + 5, (helper, took)
         assert not Path(f"/proc/{(home / (helper + '.pid')).read_text().strip()}").exists(), f"{helper} was left"
+    # The launcher has started something, then its keeper stops answering.
+    stand_in("gio", f"sleep 600 >/dev/null 2>&1 &\necho $! > {home}/started.pid\nkill -STOP $PPID\nsleep 600\n")
+    began = time.monotonic()
+    result = subprocess.run([BLOOD_AGENT, "--desktop", "launch", token, "stuck.desktop"], env=env,
+                            stdin=subprocess.PIPE, capture_output=True, timeout=60)
+    took = time.monotonic() - began
+    assert result.returncode == 1 and b"did not answer within 35 seconds" in result.stderr, result
+    assert 34 < took < 40, took
+    assert not alive(int((home / "gio.pid").read_text())), "the hung launcher was left"
+    started = int((home / "started.pid").read_text())
+    assert alive(started), "what the launcher had started was stopped"
+    os.kill(started, signal.SIGKILL)
+    # Neither gio that cannot be run nor a keeper that dies is a time limit.
+    missing = subprocess.run([BLOOD_AGENT, "--desktop", "launch", token, "stuck.desktop"],
+                             env=dict(env, PATH="/nowhere"), stdin=subprocess.PIPE, capture_output=True, timeout=20)
+    assert (missing.returncode, missing.stderr) == (1, b"x11-bridge-agent: cannot start gio\n"), missing
+    stand_in("gio", "kill -KILL $PPID\n")
+    crashed = subprocess.run([BLOOD_AGENT, "--desktop", "launch", token, "stuck.desktop"],
+                             env=env, stdin=subprocess.PIPE, capture_output=True, timeout=20)
+    assert crashed.returncode == 1 and b"ended before gio finished" in crashed.stderr, crashed
+    os.kill(int((home / "gio.pid").read_text()), signal.SIGKILL)
+    print("a hung or dead keeper and a missing gio are reported as such")
     application = int((home / "app.pid").read_text())
     assert alive(application), "the launched application was killed with gio"
     os.kill(application, signal.SIGKILL)
@@ -4017,6 +5018,24 @@ def check_wayland(env, work):
         program(tools / "hyprctl", f"cat {listing}\n")
         print("a slow hyprctl neither duplicates nor loses a window")
 
+        # A terminal, and a chosen agent, that leave their parent and drop their environment.
+        program(tools / "wipes",
+                f"( env -i sh -c 'echo $$ > {home}/wiped.pid; exec /bin/sleep 600' >/dev/null 2>&1 & )\n")
+        program(tools / "omarchy-launch-tui", f"exec {tools}/wipes\n")
+        for number, args in ((11, ("open", token, "herdr.desktop")), (12, ("open-agent", token, "agent.desktop", "codex"))):
+            (home / "default").unlink(missing_ok=True)
+            (home / "wiped.pid").unlink(missing_ok=True)
+            show()
+            watch = Watch(opted, *args)
+            settle(lambda: (home / "wiped.pid").exists() and (home / "wiped.pid").read_text(), "nothing was launched")
+            wiped = int((home / "wiped.pid").read_text())
+            processes.append(wiped)
+            show(window(number, wiped, "herdr" if number == 11 else "agent"))
+            assert watch.line() == f"wl:{number}", args
+            assert watch.finish()[0] == 0
+            os.kill(wiped, signal.SIGKILL)
+        print("terminal entries and chosen agents are recognised after dropping their environment")
+
         # What a terminal writes is bounded, and never stops it.
         program(tools / "noisy",
                 f"head -c 3000000 /dev/zero >&2 && echo ok > {home}/survived\nexec sleep 600\n")
@@ -4171,6 +5190,7 @@ def main():
         check_race_limit(env, spawn)
         check_slow_refusals(env, spawn)
         check_input(env, spawn, work)
+        check_popup_keys(env, work)
         check_unmapped_keys(env, work)
         check_release_paths(env, spawn, work)
         check_child_focus(env, work, wm)
@@ -4182,6 +5202,8 @@ def main():
         check_clipboard_order(env, spawn)
         check_desktop(env, spawn, work)
         check_hyprland(env, work)
+        check_keeper(env, work)
+        check_detached(env, work)
         check_app_owners(env, work)
         check_launching(env, work)
         check_wayland(env, work)
