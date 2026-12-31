@@ -3092,6 +3092,70 @@ while True:
 """
 
 
+# Selects focus and map events on the windows given, then sleeps on stdin. The
+# events wait unread in its connection, and are read only to explain a failure.
+RECORDER = """
+import ctypes as c, sys
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+x.XDefaultRootWindow.restype = c.c_ulong
+d = c.c_void_p(x.XOpenDisplay(None))
+# FocusChangeMask, and on the root SubstructureNotifyMask too.
+x.XSelectInput(d, c.c_ulong(x.XDefaultRootWindow(d)), c.c_long(0x280000))
+for w in sys.argv[1:]:
+    x.XSelectInput(d, c.c_ulong(int(w)), c.c_long(0x200000))
+x.XSync(d, 0)
+print("ready", flush=True)
+if not sys.stdin.readline():
+    sys.exit()
+
+class Event(c.Union):
+    class Any(c.Structure):
+        _fields_ = [("type", c.c_int), ("serial", c.c_ulong), ("sent", c.c_int), ("display", c.c_void_p),
+                    ("window", c.c_ulong)]
+
+    class Focus(c.Structure):
+        _fields_ = [("type", c.c_int), ("serial", c.c_ulong), ("sent", c.c_int), ("display", c.c_void_p),
+                    ("window", c.c_ulong), ("mode", c.c_int), ("detail", c.c_int)]
+
+    class Map(c.Structure):
+        _fields_ = [("type", c.c_int), ("serial", c.c_ulong), ("sent", c.c_int), ("display", c.c_void_p),
+                    ("event", c.c_ulong), ("window", c.c_ulong)]
+
+    _fields_ = [("any", Any), ("focus", Focus), ("map", Map), ("pad", c.c_long * 24)]
+
+names = {9: "FocusIn", 10: "FocusOut", 18: "UnmapNotify", 19: "MapNotify"}
+event = Event()
+x.XSync(d, 0)
+while x.XPending(d):
+    x.XNextEvent(d, c.byref(event))
+    kind = event.any.type
+    if kind in (9, 10):
+        print(f"{names[kind]} {event.focus.window:#x} mode={event.focus.mode} detail={event.focus.detail}")
+    elif kind in (18, 19):
+        print(f"{names[kind]} {event.map.window:#x}")
+"""
+
+
+def explain_focused_popup(env, recorder, popup, owner, parent):
+    """Print what decides whether a popup takes keys. It never raises, so the
+    failure it explains is the one reported."""
+    def show(what, read):
+        try:
+            print(f"{what}: {read()}", flush=True)
+        except Exception as error:
+            print(f"{what}: unavailable, {error!r}", flush=True)
+
+    show("popup", lambda: f"{popup:#x}, expected owner {owner:#x}, parent in its Place {parent:#x}")
+    show("popup's record", lambda: subprocess.check_output(
+        ["xprop", "-id", str(popup), "_X11_BRIDGE_OPENER"], env=env, text=True, timeout=5).strip())
+    show("X focus now", lambda: hex(int(server_query(env, "w=c.c_ulong(); r=c.c_int(); "
+        "x.XGetInputFocus(d,c.byref(w),c.byref(r)); print(w.value)"))))
+    # The newest last: the popup's own map is among them.
+    show("focus and map events", lambda: "\n" + "\n".join(
+        recorder.communicate("\n", timeout=5)[0].splitlines()[-60:]))
+
+
 def check_hintless_popups(env, work, home, entry, app):
     """A popup without WM_TRANSIENT_FOR types only into the window that had the
     focus when it appeared."""
@@ -3107,6 +3171,7 @@ def check_hintless_popups(env, work, home, entry, app):
                     for name in ("blood-hintless", "blood-hintless-second"))
     stranger = Events(env, work, "blood-hintless-stranger", "150x100+850+10")
     streams = []
+    recorder = None
 
     def focus(xid):
         settle(lambda: subprocess.run(["xdotool", "windowfocus", "--sync", str(xid)], env=env, timeout=5,
@@ -3152,6 +3217,10 @@ def check_hintless_popups(env, work, home, entry, app):
         return tuple(int(part.split(":")[1]) for part in found.split()[:2])
 
     try:
+        recorder = subprocess.Popen(
+            [sys.executable, "-I", "-c", RECORDER, str(main), str(second), str(stranger.xid)],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert recorder.stdout.readline() == "ready\n", "the event recorder did not start"
         focus(main)
         xid = popup("MENU")
         menu, where = attach(xid)
@@ -3203,8 +3272,13 @@ def check_hintless_popups(env, work, home, entry, app):
         focus(main)
         accepted(moved, "where the popup appeared, however soon the focus left")
         focus(main)
-        early, _ = attach(popup("MENU", "focused-popup"))
-        accepted(early, "where the focus went just before the popup appeared")
+        popped = popup("MENU", "focused-popup")
+        early, where = attach(popped)
+        try:
+            accepted(early, "where the focus went just before the popup appeared")
+        except AssertionError:
+            explain_focused_popup(env, recorder, popped, second, where[3])
+            raise
         focus(main)
         refused(early, "where the focus was before it moved")
 
@@ -3260,6 +3334,8 @@ def check_hintless_popups(env, work, home, entry, app):
             if stream.process.poll() is None:
                 stream.process.kill()
         subprocess.run(["pkill", "-f", str(script)], check=False)
+        if recorder:
+            recorder.kill()
         watch.process.kill()
         stranger.stop()
         Path(home, "applications", "hintless.desktop").unlink()
